@@ -10,7 +10,7 @@ use std::ops::Deref;
 static HELP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#\s+HELP\s+(\w+)\s+(.+)$").unwrap());
 static TYPE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#\s+TYPE\s+(\w+)\s+(\w+)").unwrap());
 static SAMPLE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?P<name>\w+)(\{(?P<labels>[^}]+)\})?\s+(?P<value>\S+)(\s+(?P<timestamp>\S+))?")
+    Regex::new(r"^(?P<name>\w+)(\{(?P<labels>[^}]*)\})?\s+(?P<value>\S+)(\s+(?P<timestamp>\S+))?")
         .unwrap()
 });
 
@@ -395,6 +395,15 @@ mod tests {
             }
         );
         assert_eq!(
+            LineInfo::parse("foo{} 2"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some(""),
+                timestamp: None,
+            }
+        );
+        assert_eq!(
             LineInfo::parse("foo{bar=baz} 2 1543182234"),
             LineInfo::Sample {
                 metric_name: "foo",
@@ -566,6 +575,23 @@ rpc_duration_seconds_count 2693
                 timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
             }
         );
+    }
+
+    #[test]
+    fn test_parse_counter_without_labels() {
+        let scrape = r#"
+# HELP my_metric_total A counter metric without labels
+# TYPE my_metric_total counter
+my_metric_total{} 1
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(s.samples.len(), 1);
+
+        let sample = &s.samples[0];
+        assert_eq!(sample.metric, "my_metric_total");
+        assert_eq!(sample.value, Value::Counter(1.0));
+        assert_eq!(sample.labels, Labels::new());
     }
 
     #[test]
