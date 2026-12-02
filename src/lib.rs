@@ -71,13 +71,10 @@ impl Scrape {
             };
 
             // Parse timestamp or use given sample time
-            let timestamp = if let Some(time) = timestamp
-                .and_then(|x| x.parse::<i64>().ok())
-                .and_then(|ts_millis| Timestamp::from_millisecond(ts_millis).ok())
-            {
-                time
-            } else {
-                sample_time
+            let timestamp = match timestamp.map(parse_timestamp) {
+                Some(Some(timestamp)) => timestamp,
+                Some(None) => continue,
+                None => sample_time,
             };
             match (types.get(metric_name), labels) {
                 (Some(SampleType::Histogram), Some(labels)) => {
@@ -131,6 +128,11 @@ impl Scrape {
         samples.extend(buckets.drain().map(|(_k, v)| v));
         Ok(Self { docs, samples })
     }
+}
+
+fn parse_timestamp(s: &str) -> Option<Timestamp> {
+    let millis = s.parse::<i64>().ok()?;
+    Timestamp::from_millisecond(millis).ok()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1097,6 +1099,11 @@ mod tests {
             "métrique 1",
             r#"foo{a:b="c"} 1"#,
             "foo -NaN",
+            "foo 1 abc",
+            "foo 1 1.5",
+            "foo 1 0x10",
+            "foo 1 99999999999999999999",
+            "foo 1 9223372036854775807",
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
