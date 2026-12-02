@@ -10,4 +10,3 @@ repository = "https://github.com/djc/prometheus-parse"
 
 [dependencies]
 jiff = { version = "1", default-features = false, features = ["std"] }
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
