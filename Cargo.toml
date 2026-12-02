@@ -3,6 +3,7 @@ name = "prometheus-parse"
 description = "A simple parser for the Prometheus text format"
 version = "0.3.0"
 edition = "2018"
+rust-version = "1.85"
 readme = "README.md"
 license = "Apache-2.0"
 keywords = ["prometheus", "parser"]
