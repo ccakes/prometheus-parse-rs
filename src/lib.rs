@@ -210,7 +210,6 @@ impl<'a> LineInfo<'a> {
         };
 
         let (labels, next) = match tokens.next() {
-            Some(Token::Labels("")) => return None,
             Some(Token::Labels(labels)) => (Some(labels), tokens.next()),
             next => (None, next),
         };
@@ -609,7 +608,15 @@ mod tests {
         );
         assert_eq!(LineInfo::parse("foo=2"), LineInfo::Ignored,);
         assert_eq!(LineInfo::parse("foo"), LineInfo::Ignored);
-        assert_eq!(LineInfo::parse("foo{} 2"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("foo{} 2"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some(""),
+                timestamp: None,
+            }
+        );
         assert_eq!(LineInfo::parse("foo{bar=baz}2"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo{bar=baz 2"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo 2{bar}"), LineInfo::Ignored);
@@ -785,6 +792,7 @@ mod tests {
             )
         );
         assert_eq!(Labels::parse("==="), Labels(HashMap::new()),);
+        assert_eq!(Labels::parse(""), Labels(HashMap::new()),);
         assert_eq!(
             Labels::parse(r#"a="x,y=z}" , b = "q\"\\\n\t""#),
             Labels(
