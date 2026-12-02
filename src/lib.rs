@@ -37,19 +37,19 @@ pub enum SampleType {
 }
 
 impl SampleType {
-    pub fn parse(s: &str) -> SampleType {
+    pub fn parse(s: &str) -> Self {
         match s {
-            "counter" => SampleType::Counter,
-            "gauge" => SampleType::Gauge,
-            "histogram" => SampleType::Histogram,
-            "summary" => SampleType::Summary,
-            _ => SampleType::Untyped,
+            "counter" => Self::Counter,
+            "gauge" => Self::Gauge,
+            "histogram" => Self::Histogram,
+            "summary" => Self::Summary,
+            _ => Self::Untyped,
         }
     }
 }
 
 impl<'a> LineInfo<'a> {
-    pub fn parse(line: &'a str) -> LineInfo<'a> {
+    pub fn parse(line: &'a str) -> Self {
         let line = line.trim();
         if line.is_empty() {
             return LineInfo::Empty;
@@ -62,7 +62,7 @@ impl<'a> LineInfo<'a> {
         .unwrap_or(LineInfo::Ignored)
     }
 
-    fn parse_comment(mut tokens: Tokens<'a>) -> Option<LineInfo<'a>> {
+    fn parse_comment(mut tokens: Tokens<'a>) -> Option<Self> {
         let (
             Some(Token::Whitespace),
             Some(Token::Word(keyword)),
@@ -107,7 +107,7 @@ impl<'a> LineInfo<'a> {
         }
     }
 
-    fn parse_sample(mut tokens: Tokens<'a>) -> Option<LineInfo<'a>> {
+    fn parse_sample(mut tokens: Tokens<'a>) -> Option<Self> {
         let Some(Token::Word(metric_name)) = tokens.next() else {
             return None;
         };
@@ -252,11 +252,11 @@ pub struct SummaryCount {
 pub struct Labels(HashMap<String, String>);
 
 impl Labels {
-    fn new() -> Labels {
-        Labels(HashMap::new())
+    fn new() -> Self {
+        Self(HashMap::new())
     }
 
-    fn parse(s: &str) -> Labels {
+    fn parse(s: &str) -> Self {
         let mut labels = HashMap::new();
         let mut rest = Some(s);
         while let Some(s) = rest {
@@ -290,7 +290,7 @@ impl Labels {
             );
         }
 
-        Labels(labels)
+        Self(labels)
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -368,13 +368,13 @@ pub enum Value {
 
 impl Value {
     fn push_histogram(&mut self, h: HistogramCount) {
-        if let &mut Value::Histogram(ref mut hs) = self {
+        if let &mut Self::Histogram(ref mut hs) = self {
             hs.push(h)
         }
     }
 
     fn push_summary(&mut self, s: SummaryCount) {
-        if let &mut Value::Summary(ref mut ss) = self {
+        if let &mut Self::Summary(ref mut ss) = self {
             ss.push(s)
         }
     }
@@ -394,14 +394,14 @@ fn parse_golang_float(s: &str) -> Result<f64, <f64 as std::str::FromStr>::Err> {
 }
 
 impl Scrape {
-    pub fn parse(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Scrape> {
-        Scrape::parse_at(lines, Timestamp::now())
+    pub fn parse(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Self> {
+        Self::parse_at(lines, Timestamp::now())
     }
 
     pub fn parse_at(
         lines: impl Iterator<Item = io::Result<String>>,
         sample_time: Timestamp,
-    ) -> io::Result<Scrape> {
+    ) -> io::Result<Self> {
         let mut docs: HashMap<String, String> = HashMap::new();
         let mut types: HashMap<String, SampleType> = HashMap::new();
         let mut aliases: HashMap<String, String> = HashMap::new();
@@ -431,11 +431,10 @@ impl Scrape {
                     timestamp,
                 } => {
                     // Parse value or skip
-                    let fvalue = if let Ok(v) = parse_golang_float(value) {
-                        v
-                    } else {
+                    let Ok(fvalue) = parse_golang_float(value) else {
                         continue;
                     };
+
                     // Parse timestamp or use given sample time
                     let timestamp = if let Some(time) = timestamp
                         .and_then(|x| x.parse::<i64>().ok())
@@ -450,7 +449,7 @@ impl Scrape {
                             if let Some((labels, lt)) = parse_bucket(labels, "le") {
                                 let sample = buckets
                                     .entry((metric_name.to_string(), labels.to_string()))
-                                    .or_insert(Sample {
+                                    .or_insert_with(|| Sample {
                                         metric: aliases
                                             .get(metric_name)
                                             .map(ToString::to_string)
@@ -469,7 +468,7 @@ impl Scrape {
                             if let Some((labels, q)) = parse_bucket(labels, "quantile") {
                                 let sample = buckets
                                     .entry((metric_name.to_string(), labels.to_string()))
-                                    .or_insert(Sample {
+                                    .or_insert_with(|| Sample {
                                         metric: metric_name.to_string(),
                                         labels,
                                         value: Value::Summary(vec![]),
@@ -496,8 +495,8 @@ impl Scrape {
                 _ => {}
             }
         }
-        samples.extend(buckets.drain().map(|(_k, v)| v).collect::<Vec<_>>());
-        Ok(Scrape { docs, samples })
+        samples.extend(buckets.drain().map(|(_k, v)| v));
+        Ok(Self { docs, samples })
     }
 }
 
