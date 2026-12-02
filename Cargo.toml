@@ -8,7 +8,6 @@ readme = "README.md"
 license = "Apache-2.0"
 keywords = ["prometheus", "parser"]
 repository = "https://github.com/ccakes/prometheus-parse-rs"
-homepage = "https://github.com/ccakes/prometheus-parse-rs"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
