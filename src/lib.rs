@@ -33,7 +33,7 @@ impl Scrape {
             let line = read_line?;
             let (metric_name, labels, value, timestamp) = match LineInfo::parse(&line) {
                 LineInfo::Doc { metric_name, doc } => {
-                    docs.insert(metric_name.to_string(), unescape(doc, Escaping::Help));
+                    docs.insert(metric_name.into_owned(), unescape(doc, Escaping::Help));
                     continue;
                 }
                 LineInfo::Type {
@@ -42,8 +42,8 @@ impl Scrape {
                     sample_type,
                 } => {
                     types.insert(metric_name.to_string(), sample_type);
-                    if let Some(alias) = metric_alias.as_ref() {
-                        aliases.insert(metric_name.into_owned(), alias.to_string());
+                    if let Some(alias) = metric_alias {
+                        aliases.insert(metric_name.into_owned(), alias.into_owned());
                     }
                     continue;
                 }
@@ -55,6 +55,7 @@ impl Scrape {
                 } => (metric_name, labels, value, timestamp),
                 _ => continue,
             };
+            let metric_name: &str = &metric_name;
 
             // Parse value or skip
             let Some(fvalue) = parse_golang_float(value) else {
@@ -127,16 +128,16 @@ impl Scrape {
 #[derive(Debug, Eq, PartialEq)]
 enum LineInfo<'a> {
     Doc {
-        metric_name: &'a str,
+        metric_name: Cow<'a, str>,
         doc: &'a str,
     },
     Type {
         metric_name: Cow<'a, str>,
-        metric_alias: Option<&'a str>,
+        metric_alias: Option<Cow<'a, str>>,
         sample_type: SampleType,
     },
     Sample {
-        metric_name: &'a str,
+        metric_name: Cow<'a, str>,
         labels: Option<&'a str>,
         value: &'a str,
         timestamp: Option<&'a str>,
@@ -164,10 +165,16 @@ impl<'a> LineInfo<'a> {
             Some(Token::Whitespace),
             Some(Token::Word(keyword)),
             Some(Token::Whitespace),
-            Some(Token::Word(metric_name)),
+            Some(metric_name),
         ) = (tokens.next(), tokens.next(), tokens.next(), tokens.next())
         else {
             return None;
+        };
+
+        let metric_name = match metric_name {
+            Token::Word(name) => Cow::Borrowed(name),
+            Token::Quoted(name) => Cow::Owned(unescape(name, Escaping::Quoted)),
+            Token::Whitespace | Token::Labels(_) | Token::Text(_) => return None,
         };
 
         match (keyword, tokens.next()) {
@@ -181,15 +188,17 @@ impl<'a> LineInfo<'a> {
                 };
 
                 let sample_type = SampleType::parse(sample_type);
+                let (metric_name, metric_alias) = match sample_type {
+                    SampleType::Histogram => (
+                        Cow::Owned(format!("{metric_name}_bucket")),
+                        Some(metric_name),
+                    ),
+                    _ => (metric_name, None),
+                };
+
                 Some(LineInfo::Type {
-                    metric_name: match sample_type {
-                        SampleType::Histogram => Cow::Owned(format!("{metric_name}_bucket")),
-                        _ => Cow::Borrowed(metric_name),
-                    },
-                    metric_alias: match sample_type {
-                        SampleType::Histogram => Some(metric_name),
-                        _ => None,
-                    },
+                    metric_name,
+                    metric_alias,
                     sample_type,
                 })
             }
@@ -198,22 +207,26 @@ impl<'a> LineInfo<'a> {
     }
 
     fn parse_sample(mut tokens: Tokens<'a>) -> Option<Self> {
-        let Some(Token::Word(metric_name)) = tokens.next() else {
-            return None;
+        let (metric_name, labels) = match tokens.next() {
+            Some(Token::Word(metric_name)) => {
+                let rest = tokens.0.trim_start();
+                if !rest.starts_with('{') {
+                    (Cow::Borrowed(metric_name), None)
+                } else {
+                    tokens.0 = rest;
+                    let Some(Token::Labels(labels)) = tokens.next() else {
+                        return None;
+                    };
+                    (Cow::Borrowed(metric_name), Some(labels))
+                }
+            }
+            Some(Token::Labels(labels)) => split_quoted_metric_name(labels)?,
+            Some(Token::Whitespace | Token::Quoted(_) | Token::Text(_)) | None => return None,
         };
 
-        let mut next = tokens.next();
-        if matches!(next, Some(Token::Whitespace)) && tokens.0.starts_with('{') {
-            next = tokens.next();
-        }
-
-        let (labels, value) = match next {
-            Some(Token::Labels(labels)) => match tokens.next() {
-                Some(Token::Whitespace) => (Some(labels), tokens.next()),
-                value => (Some(labels), value),
-            },
-            Some(Token::Whitespace) => (None, tokens.next()),
-            Some(Token::Word(_) | Token::Text(_)) | None => return None,
+        let value = match tokens.next() {
+            Some(Token::Whitespace) => tokens.next(),
+            value => value,
         };
 
         let Some(Token::Word(value) | Token::Text(value)) = value else {
@@ -237,6 +250,20 @@ impl<'a> LineInfo<'a> {
             timestamp,
         })
     }
+}
+
+fn split_quoted_metric_name(labels: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
+    let (metric_name, labels) = match find_unquoted(labels, ',') {
+        Some(end) => (&labels[..end], Some(&labels[end + 1..])),
+        None => (labels, None),
+    };
+
+    let (metric_name, rest) = split_quoted(metric_name.trim())?;
+    if !rest.is_empty() {
+        return None;
+    }
+
+    Some((Cow::Owned(unescape(metric_name, Escaping::Quoted)), labels))
 }
 
 struct Tokens<'a>(&'a str);
@@ -276,6 +303,14 @@ impl<'a> Iterator for Tokens<'a> {
             return Some(Token::Labels(labels));
         }
 
+        if first == '"' {
+            let Some((quoted, rest)) = split_quoted(self.0) else {
+                return Some(Token::Text(self.take_while(|c| !c.is_whitespace())));
+            };
+            self.0 = rest;
+            return Some(Token::Quoted(quoted));
+        }
+
         let text = self.take_while(|c| !c.is_whitespace() && c != '{');
         match text
             .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
@@ -291,7 +326,23 @@ enum Token<'a> {
     Whitespace,
     Word(&'a str),
     Labels(&'a str),
+    Quoted(&'a str),
     Text(&'a str),
+}
+
+fn split_quoted(s: &str) -> Option<(&str, &str)> {
+    let s = s.strip_prefix('"')?;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match (escaped, c) {
+            (true, _) => escaped = false,
+            (false, '\\') => escaped = true,
+            (false, '"') => return Some((&s[..i], &s[i + 1..])),
+            (false, _) => {}
+        }
+    }
+
+    None
 }
 
 fn find_unquoted(s: &str, target: char) -> Option<usize> {
@@ -351,20 +402,30 @@ impl Labels {
                 }
             };
 
-            let Some((name, value)) = pair.split_once('=') else {
-                continue;
+            let (name, value) = match split_quoted(pair.trim_start()) {
+                Some((name, rest)) => {
+                    let Some(value) = rest.trim_start().strip_prefix('=') else {
+                        continue;
+                    };
+                    (unescape(name, Escaping::Quoted), value)
+                }
+                None => {
+                    let Some((name, value)) = pair.split_once('=') else {
+                        continue;
+                    };
+                    (name.trim().to_string(), value)
+                }
             };
 
-            let name = name.trim();
             if name.is_empty() {
                 continue;
             }
 
             let value = value.trim();
             labels.insert(
-                name.to_string(),
+                name,
                 match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-                    Some(quoted) => unescape(quoted, Escaping::LabelValue),
+                    Some(quoted) => unescape(quoted, Escaping::Quoted),
                     None => value.to_string(),
                 },
             );
@@ -385,19 +446,39 @@ impl fmt::Display for Labels {
             if i > 0 {
                 f.write_str(",")?;
             }
-            write!(f, r#"{k}=""#)?;
-            for c in v.chars() {
-                match c {
-                    '\\' => f.write_str(r"\\")?,
-                    '"' => f.write_str(r#"\""#)?,
-                    '\n' => f.write_str(r"\n")?,
-                    c => f.write_char(c)?,
-                }
+
+            match is_legacy_label_name(k) {
+                true => f.write_str(k)?,
+                false => write_quoted(f, k)?,
             }
-            f.write_char('"')?;
+            f.write_char('=')?;
+            write_quoted(f, v)?;
         }
         Ok(())
     }
+}
+
+fn is_legacy_label_name(name: &str) -> bool {
+    for (i, c) in name.char_indices() {
+        if !(c.is_ascii_alphabetic() || c == '_' || (i > 0 && c.is_ascii_digit())) {
+            return false;
+        }
+    }
+
+    !name.is_empty()
+}
+
+fn write_quoted(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '\\' => f.write_str(r"\\")?,
+            '"' => f.write_str(r#"\""#)?,
+            '\n' => f.write_str(r"\n")?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
 }
 
 impl Deref for Labels {
@@ -420,7 +501,7 @@ fn unescape(s: &str, escaping: Escaping) -> String {
         match chars.next() {
             Some('n') => unescaped.push('\n'),
             Some('\\') => unescaped.push('\\'),
-            Some('"') if matches!(escaping, Escaping::LabelValue) => unescaped.push('"'),
+            Some('"') if matches!(escaping, Escaping::Quoted) => unescaped.push('"'),
             Some(c) => {
                 unescaped.push('\\');
                 unescaped.push(c);
@@ -433,7 +514,7 @@ fn unescape(s: &str, escaping: Escaping) -> String {
 }
 
 enum Escaping {
-    LabelValue,
+    Quoted,
     Help,
 }
 
@@ -591,7 +672,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo 2"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: None,
                 timestamp: None,
@@ -600,7 +681,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo wtf -1"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "wtf",
                 labels: None,
                 timestamp: Some("-1"),
@@ -611,7 +692,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{} 2"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some(""),
                 timestamp: None,
@@ -620,7 +701,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{bar=baz}2 1543182234"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=baz"),
                 timestamp: Some("1543182234"),
@@ -634,7 +715,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo \t{bar=\"baz\"} 2 1543182234"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=\"baz\""),
                 timestamp: Some("1543182234"),
@@ -646,7 +727,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{bar=\"baz quux\"} 2"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=\"baz quux\""),
                 timestamp: None,
@@ -655,7 +736,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse(r#"foo{route="/users/{id}",q="}\"}"} 2"#),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some(r#"route="/users/{id}",q="}\"}""#),
                 timestamp: None,
@@ -664,7 +745,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{bar=baz}\t2  1543182234 trailing"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=baz"),
                 timestamp: Some("1543182234"),
@@ -673,7 +754,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo 2 1543182234"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: None,
                 timestamp: Some("1543182234"),
@@ -682,7 +763,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{bar=baz} 2 1543182234"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=baz"),
                 timestamp: Some("1543182234"),
@@ -691,7 +772,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("foo{bar=baz,quux=nonce} 2 1543182234"),
             LineInfo::Sample {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 value: "2",
                 labels: Some("bar=baz,quux=nonce"),
                 timestamp: Some("1543182234"),
@@ -700,21 +781,21 @@ mod tests {
         assert_eq!(
             LineInfo::parse("# HELP foo this is a docstring"),
             LineInfo::Doc {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 doc: "this is a docstring"
             },
         );
         assert_eq!(
             LineInfo::parse("#\tHELP  foo \t this is a docstring"),
             LineInfo::Doc {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 doc: "this is a docstring"
             },
         );
         assert_eq!(
             LineInfo::parse("# HELP foo"),
             LineInfo::Doc {
-                metric_name: "foo",
+                metric_name: "foo".into(),
                 doc: "",
             },
         );
@@ -733,7 +814,7 @@ mod tests {
             LineInfo::parse("#\tTYPE  foo \t histogram"),
             LineInfo::Type {
                 metric_name: Cow::Borrowed("foo_bucket"),
-                metric_alias: Some("foo"),
+                metric_alias: Some("foo".into()),
                 sample_type: SampleType::Histogram,
             },
         );
@@ -750,9 +831,47 @@ mod tests {
         assert_eq!(LineInfo::parse("# TYPE foo -counter"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# a comment"), LineInfo::Ignored);
         assert_eq!(
+            LineInfo::parse(r#"{"my.dotted.metric", "error.message"="Not Found"} 1"#),
+            LineInfo::Sample {
+                metric_name: "my.dotted.metric".into(),
+                value: "1",
+                labels: Some(r#" "error.message"="Not Found""#),
+                timestamp: None,
+            }
+        );
+        assert_eq!(
+            LineInfo::parse(r#"{ "quoted \"name\", with comma" }2 1543182234"#),
+            LineInfo::Sample {
+                metric_name: r#"quoted "name", with comma"#.into(),
+                value: "2",
+                labels: None,
+                timestamp: Some("1543182234"),
+            }
+        );
+        assert_eq!(LineInfo::parse(r#"{bar="baz"} 1"#), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse(r#"{"bar"="baz"} 1"#), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse(r#"{"unterminated} 1"#), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse(r#""foo" 1"#), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse(r#"# HELP "my.dotted metric" Help \"text\""#),
+            LineInfo::Doc {
+                metric_name: "my.dotted metric".into(),
+                doc: r#"Help \"text\""#,
+            }
+        );
+        assert_eq!(
+            LineInfo::parse(r#"# TYPE "my.histogram" histogram"#),
+            LineInfo::Type {
+                metric_name: "my.histogram_bucket".into(),
+                metric_alias: Some("my.histogram".into()),
+                sample_type: SampleType::Histogram,
+            },
+        );
+        assert_eq!(LineInfo::parse(r#"# HELP "foo"bar doc"#), LineInfo::Ignored);
+        assert_eq!(
             LineInfo::parse("job:http_requests:rate5m{job=\"api\"} 2.5"),
             LineInfo::Sample {
-                metric_name: "job:http_requests:rate5m",
+                metric_name: "job:http_requests:rate5m".into(),
                 value: "2.5",
                 labels: Some("job=\"api\""),
                 timestamp: None,
@@ -761,7 +880,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("# HELP job:http_requests:rate5m Request rate"),
             LineInfo::Doc {
-                metric_name: "job:http_requests:rate5m",
+                metric_name: "job:http_requests:rate5m".into(),
                 doc: "Request rate",
             }
         );
@@ -831,10 +950,76 @@ mod tests {
             )
         );
 
+        assert_eq!(
+            Labels::parse(r#""error.message"="Not Found", "a=b,c" = "d","\"q\""="e""#),
+            Labels(
+                [
+                    ("error.message", "Not Found"),
+                    ("a=b,c", "d"),
+                    ("\"q\"", "e")
+                ]
+                .iter()
+                .map(pair_to_string)
+                .collect()
+            )
+        );
+        assert_eq!(Labels::parse(r#""foo"bar="baz""#), Labels(HashMap::new()));
+
+        let labels = Labels::parse(r#""error.message"="x","1a"="y",_b2="z""#);
+        assert_eq!(
+            labels.to_string(),
+            r#""1a"="y",_b2="z","error.message"="x""#
+        );
+        assert_eq!(Labels::parse(&labels.to_string()), labels);
+
         let labels = Labels::parse(r#"a="x\",b=\"y",b="\\\n""#);
         assert_eq!(labels.get("a"), Some(r#"x",b="y"#));
         assert_eq!(labels.to_string(), r#"a="x\",b=\"y",b="\\\n""#);
         assert_eq!(Labels::parse(&labels.to_string()), labels);
+    }
+
+    #[test]
+    fn test_parse_utf8_names() {
+        let scrape = r#"
+# HELP "my.dotted.metric" A metric with dots
+# TYPE "my.dotted.metric" counter
+{"my.dotted.metric", "error.message"="Not Found"} 1
+# TYPE "my.histogram" histogram
+{"my.histogram_bucket", "le"="1", "service.name"="a"} 2
+{"my.histogram_bucket","service.name"="a",le="+Inf"} 3
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(s.samples.len(), 2);
+        assert_eq!(
+            s.docs.get("my.dotted.metric").map(String::as_str),
+            Some("A metric with dots")
+        );
+
+        let mut samples = HashMap::new();
+        for sample in &s.samples {
+            samples.insert(sample.metric.as_str(), sample);
+        }
+
+        let counter = samples["my.dotted.metric"];
+        assert_eq!(counter.value, Value::Counter(1f64));
+        assert_eq!(counter.labels.get("error.message"), Some("Not Found"));
+
+        let histogram = samples["my.histogram"];
+        assert_eq!(histogram.labels.get("service.name"), Some("a"));
+        assert_eq!(
+            histogram.value,
+            Value::Histogram(vec![
+                HistogramCount {
+                    less_than: 1f64,
+                    count: 2f64,
+                },
+                HistogramCount {
+                    less_than: f64::INFINITY,
+                    count: 3f64,
+                },
+            ])
+        );
     }
 
     #[test]
