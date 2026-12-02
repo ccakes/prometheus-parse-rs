@@ -2,7 +2,6 @@
 name = "prometheus-parse"
 description = "A simple parser for the Prometheus text format"
 version = "0.3.0"
-authors = ["Cameron Daniel <cam.daniel@gmail.com>"]
 edition = "2018"
 readme = "README.md"
 license = "Apache-2.0"
