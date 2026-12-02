@@ -123,7 +123,7 @@ impl Scrape {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum LineInfo<'a> {
+enum LineInfo<'a> {
     Doc {
         metric_name: &'a str,
         doc: &'a str,
@@ -144,7 +144,7 @@ pub enum LineInfo<'a> {
 }
 
 impl<'a> LineInfo<'a> {
-    pub fn parse(line: &'a str) -> Self {
+    fn parse(line: &'a str) -> Self {
         let line = line.trim();
         if line.is_empty() {
             return LineInfo::Empty;
@@ -472,7 +472,7 @@ pub struct SummaryCount {
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
-pub enum SampleType {
+enum SampleType {
     Counter,
     Gauge,
     Histogram,
@@ -481,7 +481,7 @@ pub enum SampleType {
 }
 
 impl SampleType {
-    pub fn parse(s: &str) -> Self {
+    fn parse(s: &str) -> Self {
         match s {
             "counter" => Self::Counter,
             "gauge" => Self::Gauge,
