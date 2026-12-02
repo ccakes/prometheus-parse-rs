@@ -1,6 +1,7 @@
 use jiff::Timestamp;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 use std::io;
 use std::ops::Deref;
 
@@ -170,7 +171,7 @@ impl<'a> Iterator for Tokens<'a> {
         }
 
         if first == '{' {
-            let Some(end) = self.0.find('}') else {
+            let Some(end) = find_unquoted(self.0, '}') else {
                 return Some(Token::Text(self.take_while(|c| !c.is_whitespace())));
             };
             let labels = &self.0[1..end];
@@ -196,6 +197,29 @@ enum Token<'a> {
     Text(&'a str),
 }
 
+fn find_unquoted(s: &str, target: char) -> Option<usize> {
+    let mut quote = Quote::Outside;
+    for (i, c) in s.char_indices() {
+        quote = match (quote, c) {
+            (Quote::Outside, c) if c == target => return Some(i),
+            (Quote::Outside, '"') => Quote::Inside,
+            (Quote::Outside, _) => Quote::Outside,
+            (Quote::Inside, '"') => Quote::Outside,
+            (Quote::Inside, '\\') => Quote::Escaped,
+            (Quote::Inside, _) => Quote::Inside,
+            (Quote::Escaped, _) => Quote::Inside,
+        };
+    }
+
+    None
+}
+
+enum Quote {
+    Outside,
+    Inside,
+    Escaped,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
     pub metric: String,
@@ -205,26 +229,10 @@ pub struct Sample {
 }
 
 fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
-    let mut labs = HashMap::new();
-
-    let mut value = None;
-    for kv in s.split(',') {
-        let kvpair = kv.split('=').collect::<Vec<_>>();
-        if kvpair.len() != 2 || kvpair[0].is_empty() {
-            continue;
-        }
-        let (k, v) = (kvpair[0], kvpair[1].trim_matches('"'));
-        if k == label {
-            value = match parse_golang_float(v) {
-                Ok(v) => Some(v),
-                Err(_) => return None,
-            };
-        } else {
-            labs.insert(k.to_string(), v.to_string());
-        }
-    }
-
-    value.map(|v| (Labels(labs), v))
+    let mut labels = Labels::parse(s);
+    let value = labels.0.remove(label)?;
+    let value = parse_golang_float(&value).ok()?;
+    Some((labels, value))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -248,23 +256,68 @@ impl Labels {
     }
 
     fn parse(s: &str) -> Labels {
-        let mut l = HashMap::new();
-        for kv in s.split(',') {
-            let kvpair = kv.split('=').collect::<Vec<_>>();
-            if kvpair.len() != 2 || kvpair[0].is_empty() {
+        let mut labels = HashMap::new();
+        let mut rest = Some(s);
+        while let Some(s) = rest {
+            let pair = match find_unquoted(s, ',') {
+                Some(end) => {
+                    rest = Some(&s[end + 1..]);
+                    &s[..end]
+                }
+                None => {
+                    rest = None;
+                    s
+                }
+            };
+
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+
+            let name = name.trim();
+            if name.is_empty() {
                 continue;
             }
-            l.insert(
-                kvpair[0].to_string(),
-                kvpair[1].trim_matches('"').to_string(),
+
+            let value = value.trim();
+            labels.insert(
+                name.to_string(),
+                match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                    Some(quoted) => unescape(quoted),
+                    None => value.to_string(),
+                },
             );
         }
-        Labels(l)
+
+        Labels(labels)
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(|x| x.as_str())
     }
+}
+
+fn unescape(s: &str) -> String {
+    let mut unescaped = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            unescaped.push(c);
+            continue;
+        }
+
+        match chars.next() {
+            Some('n') => unescaped.push('\n'),
+            Some(c @ ('\\' | '"')) => unescaped.push(c),
+            Some(c) => {
+                unescaped.push('\\');
+                unescaped.push(c);
+            }
+            None => unescaped.push('\\'),
+        }
+    }
+
+    unescaped
 }
 
 impl Deref for Labels {
@@ -282,7 +335,16 @@ impl core::fmt::Display for Labels {
             if i > 0 {
                 f.write_str(",")?;
             }
-            write!(f, r#"{k}="{v}""#)?;
+            write!(f, r#"{k}=""#)?;
+            for c in v.chars() {
+                match c {
+                    '\\' => f.write_str(r"\\")?,
+                    '"' => f.write_str(r#"\""#)?,
+                    '\n' => f.write_str(r"\n")?,
+                    c => f.write_char(c)?,
+                }
+            }
+            f.write_char('"')?;
         }
         Ok(())
     }
@@ -478,6 +540,15 @@ mod tests {
             }
         );
         assert_eq!(
+            LineInfo::parse(r#"foo{route="/users/{id}",q="}\"}"} 2"#),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some(r#"route="/users/{id}",q="}\"}""#),
+                timestamp: None,
+            }
+        );
+        assert_eq!(
             LineInfo::parse("foo{bar=baz}\t2  1543182234 trailing"),
             LineInfo::Sample {
                 metric_name: "foo",
@@ -606,6 +677,20 @@ mod tests {
             )
         );
         assert_eq!(Labels::parse("==="), Labels(HashMap::new()),);
+        assert_eq!(
+            Labels::parse(r#"a="x,y=z}" , b = "q\"\\\n\t""#),
+            Labels(
+                [("a", "x,y=z}"), ("b", "q\"\\\n\\t")]
+                    .iter()
+                    .map(pair_to_string)
+                    .collect()
+            )
+        );
+
+        let labels = Labels::parse(r#"a="x\",b=\"y",b="\\\n""#);
+        assert_eq!(labels.get("a"), Some(r#"x",b="y"#));
+        assert_eq!(labels.to_string(), r#"a="x\",b=\"y",b="\\\n""#);
+        assert_eq!(Labels::parse(&labels.to_string()), labels);
     }
 
     #[test]
@@ -698,6 +783,39 @@ rpc_duration_seconds_count 2693
                 timestamp: Timestamp::from_millisecond(1395066363000).unwrap(),
             }
         );
+        let msdos =
+            assert_match_sample(&s.samples, |s| s.metric == "msdos_file_access_time_seconds");
+        assert_eq!(msdos.labels.get("path"), Some(r"C:\DIR\FILE.TXT"));
+        assert_eq!(
+            msdos.labels.get("error"),
+            Some("Cannot find file:\n\"FILE.TXT\"")
+        );
+    }
+
+    #[test]
+    fn test_parse_quoted_labels() {
+        let scrape = r#"
+# TYPE http_duration_seconds histogram
+http_duration_seconds_bucket{route="/users/{id}",query="a=1,b=2",le="0.1"} 1
+http_duration_seconds_bucket{route="/users/{id}",query="a=1,b=2",le="+Inf"} 2
+http_duration_seconds_bucket{route="/users/{id}",query="a=1",le="0.1"} 3
+http_duration_seconds_bucket{route="/users/{id}",query="a=1",le="+Inf"} 4
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(s.samples.len(), 2);
+
+        let mut queries = Vec::new();
+        for sample in &s.samples {
+            assert_eq!(sample.labels.get("route"), Some("/users/{id}"));
+            let Value::Histogram(buckets) = &sample.value else {
+                panic!("expected histogram, got {:?}", sample.value);
+            };
+            assert_eq!(buckets.len(), 2);
+            queries.push(sample.labels.get("query").unwrap());
+        }
+        queries.sort();
+        assert_eq!(queries, ["a=1", "a=1,b=2"]);
     }
 
     #[test]
