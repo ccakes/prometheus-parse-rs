@@ -434,7 +434,12 @@ impl Labels {
                 return None;
             }
 
-            labels.insert(name, unescape(value, Escaping::Quoted)?);
+            if labels
+                .insert(name, unescape(value, Escaping::Quoted)?)
+                .is_some()
+            {
+                return None;
+            }
         }
 
         Some(Self(labels))
@@ -1010,6 +1015,8 @@ mod tests {
             r#"foo="\t""#,
             r#"foo="bar\x""#,
             r#""foo\tbar"="baz""#,
+            r#"foo="1",foo="2""#,
+            r#"foo="1","foo"="2""#,
             ",",
             "===",
             "foo",
@@ -1045,6 +1052,7 @@ mod tests {
             r#"foo{a="b"c} 1"#,
             r#"foo{a="\t"} 1"#,
             r#"{"foo\tbar"} 1"#,
+            r#"foo{a="1",b="2",a="3"} 1"#,
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
