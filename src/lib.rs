@@ -1,5 +1,5 @@
-use chrono::{DateTime, TimeZone, Utc};
 use itertools::Itertools;
+use jiff::Timestamp;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -117,7 +117,7 @@ pub struct Sample {
     pub metric: String,
     pub value: Value,
     pub labels: Labels,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
@@ -246,12 +246,12 @@ fn parse_golang_float(s: &str) -> Result<f64, <f64 as std::str::FromStr>::Err> {
 
 impl Scrape {
     pub fn parse(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Scrape> {
-        Scrape::parse_at(lines, Utc::now())
+        Scrape::parse_at(lines, Timestamp::now())
     }
 
     pub fn parse_at(
         lines: impl Iterator<Item = io::Result<String>>,
-        sample_time: DateTime<Utc>,
+        sample_time: Timestamp,
     ) -> io::Result<Scrape> {
         let mut docs: HashMap<String, String> = HashMap::new();
         let mut types: HashMap<String, SampleType> = HashMap::new();
@@ -293,7 +293,7 @@ impl Scrape {
                     // Parse timestamp or use given sample time
                     let timestamp = if let Some(time) = timestamp
                         .and_then(|x| x.parse::<i64>().ok())
-                        .and_then(|ts_millis| Utc.timestamp_millis_opt(ts_millis).single())
+                        .and_then(|ts_millis| Timestamp::from_millisecond(ts_millis).ok())
                     {
                         time
                     } else {
@@ -545,7 +545,7 @@ rpc_duration_seconds_count 2693
                         .map(pair_to_string)
                         .collect()
                 ),
-                timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
+                timestamp: Timestamp::from_millisecond(1395066363000).unwrap(),
             }
         );
         assert_eq!(
@@ -560,7 +560,7 @@ rpc_duration_seconds_count 2693
                         .map(pair_to_string)
                         .collect()
                 ),
-                timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
+                timestamp: Timestamp::from_millisecond(1395066363000).unwrap(),
             }
         );
     }
@@ -638,7 +638,7 @@ rpc_duration_seconds_count{service="backup",code="400"} 2693 1395066363000
                         .map(pair_to_string)
                         .collect()
                 ),
-                timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
+                timestamp: Timestamp::from_millisecond(1395066363000).unwrap(),
             }
         );
         assert_eq!(
@@ -674,7 +674,7 @@ rpc_duration_seconds_count{service="backup",code="400"} 2693 1395066363000
                         .map(pair_to_string)
                         .collect()
                 ),
-                timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
+                timestamp: Timestamp::from_millisecond(1395066363000).unwrap(),
             }
         );
     }
