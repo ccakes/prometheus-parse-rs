@@ -209,7 +209,12 @@ impl<'a> LineInfo<'a> {
             return None;
         };
 
-        let (labels, next) = match tokens.next() {
+        let mut next = tokens.next();
+        if matches!(next, Some(Token::Whitespace)) && tokens.0.starts_with('{') {
+            next = tokens.next();
+        }
+
+        let (labels, next) = match next {
             Some(Token::Labels(labels)) => (Some(labels), tokens.next()),
             next => (None, next),
         };
@@ -619,6 +624,16 @@ mod tests {
         );
         assert_eq!(LineInfo::parse("foo{bar=baz}2"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo{bar=baz 2"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("foo \t{bar=\"baz\"} 2 1543182234"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some("bar=\"baz\""),
+                timestamp: Some("1543182234"),
+            }
+        );
+        assert_eq!(LineInfo::parse("foo {bar=\"baz\"}"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo 2{bar}"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo 2 1543182234{"), LineInfo::Ignored);
         assert_eq!(
