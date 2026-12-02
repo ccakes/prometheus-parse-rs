@@ -181,7 +181,7 @@ impl<'a> Iterator for Tokens<'a> {
 
         let text = self.take_while(|c| !c.is_whitespace() && c != '{');
         match text
-            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
             .is_empty()
         {
             true => Some(Token::Word(text)),
@@ -630,6 +630,30 @@ mod tests {
         assert_eq!(LineInfo::parse("# TYPE foo"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# TYPE foo -counter"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# a comment"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("job:http_requests:rate5m{job=\"api\"} 2.5"),
+            LineInfo::Sample {
+                metric_name: "job:http_requests:rate5m",
+                value: "2.5",
+                labels: Some("job=\"api\""),
+                timestamp: None,
+            }
+        );
+        assert_eq!(
+            LineInfo::parse("# HELP job:http_requests:rate5m Request rate"),
+            LineInfo::Doc {
+                metric_name: "job:http_requests:rate5m",
+                doc: "Request rate",
+            }
+        );
+        assert_eq!(
+            LineInfo::parse("# TYPE job:http_requests:rate5m gauge"),
+            LineInfo::Type {
+                metric_name: "job:http_requests:rate5m".to_string(),
+                metric_alias: None,
+                sample_type: SampleType::Gauge,
+            },
+        );
     }
 
     fn pair_to_string(pair: &(&str, &str)) -> (String, String) {
