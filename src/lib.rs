@@ -1,6 +1,7 @@
 use jiff::Timestamp;
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io;
@@ -41,7 +42,7 @@ impl Scrape {
                 } => {
                     types.insert(metric_name.to_string(), sample_type);
                     if let Some(alias) = metric_alias.as_ref() {
-                        aliases.insert(metric_name, alias.to_string());
+                        aliases.insert(metric_name.into_owned(), alias.to_string());
                     }
                     continue;
                 }
@@ -129,8 +130,8 @@ enum LineInfo<'a> {
         doc: &'a str,
     },
     Type {
-        metric_name: String,
-        metric_alias: Option<String>,
+        metric_name: Cow<'a, str>,
+        metric_alias: Option<&'a str>,
         sample_type: SampleType,
     },
     Sample {
@@ -188,11 +189,11 @@ impl<'a> LineInfo<'a> {
                 let sample_type = SampleType::parse(sample_type);
                 Some(LineInfo::Type {
                     metric_name: match sample_type {
-                        SampleType::Histogram => format!("{}_bucket", metric_name),
-                        _ => metric_name.to_string(),
+                        SampleType::Histogram => Cow::Owned(format!("{metric_name}_bucket")),
+                        _ => Cow::Borrowed(metric_name),
                     },
                     metric_alias: match sample_type {
-                        SampleType::Histogram => Some(metric_name.to_string()),
+                        SampleType::Histogram => Some(metric_name),
                         _ => None,
                     },
                     sample_type,
@@ -607,7 +608,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("# TYPE foobar bazquux"),
             LineInfo::Type {
-                metric_name: "foobar".to_string(),
+                metric_name: Cow::Borrowed("foobar"),
                 metric_alias: None,
                 sample_type: SampleType::Untyped,
             },
@@ -615,15 +616,15 @@ mod tests {
         assert_eq!(
             LineInfo::parse("#\tTYPE  foo \t histogram"),
             LineInfo::Type {
-                metric_name: "foo_bucket".to_string(),
-                metric_alias: Some("foo".to_string()),
+                metric_name: Cow::Borrowed("foo_bucket"),
+                metric_alias: Some("foo"),
                 sample_type: SampleType::Histogram,
             },
         );
         assert_eq!(
             LineInfo::parse("# TYPE foo counter trailing"),
             LineInfo::Type {
-                metric_name: "foo".to_string(),
+                metric_name: Cow::Borrowed("foo"),
                 metric_alias: None,
                 sample_type: SampleType::Counter,
             },
@@ -651,7 +652,7 @@ mod tests {
         assert_eq!(
             LineInfo::parse("# TYPE job:http_requests:rate5m gauge"),
             LineInfo::Type {
-                metric_name: "job:http_requests:rate5m".to_string(),
+                metric_name: Cow::Borrowed("job:http_requests:rate5m"),
                 metric_alias: None,
                 sample_type: SampleType::Gauge,
             },
