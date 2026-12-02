@@ -184,7 +184,7 @@ impl<'a> LineInfo<'a> {
                 doc: tokens.0,
             }),
             ("TYPE", Some(Token::Whitespace)) => {
-                let Some(Token::Word(sample_type)) = tokens.next() else {
+                let (Some(Token::Word(sample_type)), None) = (tokens.next(), tokens.next()) else {
                     return None;
                 };
 
@@ -842,6 +842,10 @@ mod tests {
         );
         assert_eq!(
             LineInfo::parse("# TYPE foo counter trailing"),
+            LineInfo::Ignored
+        );
+        assert_eq!(
+            LineInfo::parse("# TYPE foo counter\t"),
             LineInfo::Type {
                 metric_name: Cow::Borrowed("foo"),
                 metric_alias: None,
