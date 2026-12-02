@@ -165,24 +165,17 @@ impl<'a> LineInfo<'a> {
             Some(Token::Word(keyword)),
             Some(Token::Whitespace),
             Some(Token::Word(metric_name)),
-            Some(Token::Whitespace),
-        ) = (
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-        )
+        ) = (tokens.next(), tokens.next(), tokens.next(), tokens.next())
         else {
             return None;
         };
 
-        match keyword {
-            "HELP" => Some(LineInfo::Doc {
+        match (keyword, tokens.next()) {
+            ("HELP", Some(Token::Whitespace) | None) => Some(LineInfo::Doc {
                 metric_name,
                 doc: tokens.0,
             }),
-            "TYPE" => {
+            ("TYPE", Some(Token::Whitespace)) => {
                 let Some(Token::Word(sample_type)) = tokens.next() else {
                     return None;
                 };
@@ -718,7 +711,13 @@ mod tests {
                 doc: "this is a docstring"
             },
         );
-        assert_eq!(LineInfo::parse("# HELP foo"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("# HELP foo"),
+            LineInfo::Doc {
+                metric_name: "foo",
+                doc: "",
+            },
+        );
         assert_eq!(LineInfo::parse("#HELP foo doc"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# HELPER foo doc"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# HELP foo{} doc"), LineInfo::Ignored);
@@ -1050,6 +1049,8 @@ rpc_duration_seconds_count 2693
         let scrape = r#"
 # HELP foo Path like C:\\DIR\nsecond line, with \"quotes\" and \t kept
 foo 1
+# HELP bar
+bar 1
 "#;
         let br = io::BufReader::new(scrape.as_bytes());
         let s = Scrape::parse(br.lines()).unwrap();
@@ -1057,6 +1058,7 @@ foo 1
             s.docs.get("foo").map(String::as_str),
             Some("Path like C:\\DIR\nsecond line, with \\\"quotes\\\" and \\t kept")
         );
+        assert_eq!(s.docs.get("bar").map(String::as_str), Some(""));
     }
 
     #[test]
