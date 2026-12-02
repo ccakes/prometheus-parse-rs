@@ -21,11 +21,11 @@ impl Scrape {
         lines: impl Iterator<Item = io::Result<String>>,
         sample_time: Timestamp,
     ) -> io::Result<Self> {
-        let mut docs: HashMap<String, String> = HashMap::new();
-        let mut types: HashMap<String, SampleType> = HashMap::new();
-        let mut aliases: HashMap<String, String> = HashMap::new();
-        let mut buckets: HashMap<(String, String), Sample> = HashMap::new();
-        let mut samples: Vec<Sample> = vec![];
+        let mut docs = HashMap::new();
+        let mut types = HashMap::new();
+        let mut aliases = HashMap::new();
+        let mut buckets = HashMap::new();
+        let mut samples = vec![];
 
         for read_line in lines {
             let line = read_line?;
