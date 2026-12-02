@@ -56,6 +56,11 @@ impl Scrape {
                 _ => continue,
             };
             let metric_name: &str = &metric_name;
+            let labels = match labels.map(Labels::parse) {
+                Some(Some(labels)) => Some(labels),
+                Some(None) => continue,
+                None => None,
+            };
 
             // Parse value or skip
             let Some(fvalue) = parse_golang_float(value) else {
@@ -109,7 +114,7 @@ impl Scrape {
                 }
                 (ty, labels) => samples.push(Sample {
                     metric: metric_name.to_string(),
-                    labels: labels.map_or_else(Labels::default, Labels::parse),
+                    labels: labels.unwrap_or_default(),
                     value: match ty {
                         Some(SampleType::Counter) => Value::Counter(fvalue),
                         Some(SampleType::Gauge) => Value::Gauge(fvalue),
@@ -377,8 +382,7 @@ pub struct Sample {
     pub timestamp: Timestamp,
 }
 
-fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
-    let mut labels = Labels::parse(s);
+fn parse_bucket(mut labels: Labels, label: &str) -> Option<(Labels, f64)> {
     let value = labels.0.remove(label)?;
     let value = parse_golang_float(&value)?;
     Some((labels, value))
@@ -388,7 +392,7 @@ fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
 pub struct Labels(HashMap<String, String>);
 
 impl Labels {
-    fn parse(s: &str) -> Self {
+    fn parse(s: &str) -> Option<Self> {
         let mut labels = HashMap::new();
         let mut rest = Some(s);
         while let Some(s) = rest {
@@ -403,23 +407,23 @@ impl Labels {
                 }
             };
 
+            if rest.is_none() && pair.trim().is_empty() {
+                break;
+            }
+
             let (name, value) = match split_quoted(pair.trim_start()) {
                 Some((name, rest)) => {
-                    let Some(value) = rest.trim_start().strip_prefix('=') else {
-                        continue;
-                    };
+                    let value = rest.trim_start().strip_prefix('=')?;
                     (unescape(name, Escaping::Quoted), value)
                 }
                 None => {
-                    let Some((name, value)) = pair.split_once('=') else {
-                        continue;
-                    };
+                    let (name, value) = pair.split_once('=')?;
                     (name.trim().to_string(), value)
                 }
             };
 
             if name.is_empty() {
-                continue;
+                return None;
             }
 
             let value = value.trim();
@@ -432,7 +436,7 @@ impl Labels {
             );
         }
 
-        Self(labels)
+        Some(Self(labels))
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -931,57 +935,55 @@ mod tests {
     fn test_labels_parse() {
         assert_eq!(
             Labels::parse("foo=bar"),
-            Labels([("foo", "bar")].iter().map(pair_to_string).collect())
+            Some(Labels(
+                [("foo", "bar")].iter().map(pair_to_string).collect()
+            ))
         );
         assert_eq!(
             Labels::parse("foo=bar,"),
-            Labels([("foo", "bar")].iter().map(pair_to_string).collect())
-        );
-        assert_eq!(
-            Labels::parse(",foo=bar,"),
-            Labels([("foo", "bar")].iter().map(pair_to_string).collect())
-        );
-        assert_eq!(
-            Labels::parse("=,foo=bar,"),
-            Labels([("foo", "bar")].iter().map(pair_to_string).collect())
+            Some(Labels(
+                [("foo", "bar")].iter().map(pair_to_string).collect()
+            ))
         );
         assert_eq!(
             Labels::parse(r#"foo="bar""#),
-            Labels([("foo", "bar")].iter().map(pair_to_string).collect())
+            Some(Labels(
+                [("foo", "bar")].iter().map(pair_to_string).collect()
+            ))
         );
         assert_eq!(
             Labels::parse(r#"foo="bar",baz="quux""#),
-            Labels(
+            Some(Labels(
                 [("foo", "bar"), ("baz", "quux")]
                     .iter()
                     .map(pair_to_string)
                     .collect()
-            )
+            ))
         );
         assert_eq!(
             Labels::parse(r#"foo="foo bar",baz="baz quux""#),
-            Labels(
+            Some(Labels(
                 [("foo", "foo bar"), ("baz", "baz quux")]
                     .iter()
                     .map(pair_to_string)
                     .collect()
-            )
+            ))
         );
-        assert_eq!(Labels::parse("==="), Labels(HashMap::new()),);
-        assert_eq!(Labels::parse(""), Labels(HashMap::new()),);
+        assert_eq!(Labels::parse(""), Some(Labels(HashMap::new())));
+        assert_eq!(Labels::parse(" "), Some(Labels(HashMap::new())));
         assert_eq!(
             Labels::parse(r#"a="x,y=z}" , b = "q\"\\\n\t""#),
-            Labels(
+            Some(Labels(
                 [("a", "x,y=z}"), ("b", "q\"\\\n\\t")]
                     .iter()
                     .map(pair_to_string)
                     .collect()
-            )
+            ))
         );
 
         assert_eq!(
             Labels::parse(r#""error.message"="Not Found", "a=b,c" = "d","\"q\""="e""#),
-            Labels(
+            Some(Labels(
                 [
                     ("error.message", "Not Found"),
                     ("a=b,c", "d"),
@@ -990,21 +992,65 @@ mod tests {
                 .iter()
                 .map(pair_to_string)
                 .collect()
-            )
+            ))
         );
-        assert_eq!(Labels::parse(r#""foo"bar="baz""#), Labels(HashMap::new()));
 
-        let labels = Labels::parse(r#""error.message"="x","1a"="y",_b2="z""#);
+        for invalid in [
+            ",foo=bar",
+            "=,foo=bar,",
+            "foo=bar,,",
+            ",",
+            "===",
+            "foo",
+            r#"foo="bar",baz"#,
+            r#"="bar""#,
+            r#""foo"bar="baz""#,
+            r#"""="bar""#,
+        ] {
+            assert_eq!(Labels::parse(invalid), None, "{invalid}");
+        }
+
+        let labels = Labels::parse(r#""error.message"="x","1a"="y",_b2="z""#).unwrap();
         assert_eq!(
             labels.to_string(),
             r#""1a"="y",_b2="z","error.message"="x""#
         );
-        assert_eq!(Labels::parse(&labels.to_string()), labels);
+        assert_eq!(Labels::parse(&labels.to_string()), Some(labels));
 
-        let labels = Labels::parse(r#"a="x\",b=\"y",b="\\\n""#);
+        let labels = Labels::parse(r#"a="x\",b=\"y",b="\\\n""#).unwrap();
         assert_eq!(labels.get("a"), Some(r#"x",b="y"#));
         assert_eq!(labels.to_string(), r#"a="x\",b=\"y",b="\\\n""#);
-        assert_eq!(Labels::parse(&labels.to_string()), labels);
+        assert_eq!(Labels::parse(&labels.to_string()), Some(labels));
+    }
+
+    #[test]
+    fn test_parse_invalid_lines() {
+        for line in [
+            r#"foo{,a="b"} 1"#,
+            r#"foo{a="b",,} 1"#,
+            r#"foo{a} 1"#,
+            r#"foo{="b"} 1"#,
+        ] {
+            let lines = [Ok(line.to_owned())].into_iter();
+            let s = Scrape::parse(lines).unwrap();
+            assert!(s.samples.is_empty(), "{line}: {:?}", s.samples);
+        }
+
+        let scrape = r#"
+# TYPE h histogram
+h_bucket{le="1",,} 1
+h_bucket{le="+Inf"} 2
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(s.samples.len(), 1);
+        assert_eq!(
+            s.samples[0].value,
+            Value::Histogram(vec![HistogramCount {
+                less_than: f64::INFINITY,
+                count: 2f64,
+            }])
+        );
     }
 
     #[test]
