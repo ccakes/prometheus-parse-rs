@@ -1,5 +1,6 @@
 use jiff::Timestamp;
 
+use core::fmt;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io;
@@ -297,6 +298,36 @@ impl Labels {
     }
 }
 
+impl fmt::Display for Labels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        let sorted = self.iter().collect::<BTreeMap<_, _>>();
+        for (i, (k, v)) in sorted.into_iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, r#"{k}=""#)?;
+            for c in v.chars() {
+                match c {
+                    '\\' => f.write_str(r"\\")?,
+                    '"' => f.write_str(r#"\""#)?,
+                    '\n' => f.write_str(r"\n")?,
+                    c => f.write_char(c)?,
+                }
+            }
+            f.write_char('"')?;
+        }
+        Ok(())
+    }
+}
+
+impl Deref for Labels {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 fn unescape(s: &str, escaping: Escaping) -> String {
     let mut unescaped = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -324,36 +355,6 @@ fn unescape(s: &str, escaping: Escaping) -> String {
 enum Escaping {
     LabelValue,
     Help,
-}
-
-impl Deref for Labels {
-    type Target = HashMap<String, String>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl core::fmt::Display for Labels {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
-        let sorted = self.iter().collect::<BTreeMap<_, _>>();
-        for (i, (k, v)) in sorted.into_iter().enumerate() {
-            if i > 0 {
-                f.write_str(",")?;
-            }
-            write!(f, r#"{k}=""#)?;
-            for c in v.chars() {
-                match c {
-                    '\\' => f.write_str(r"\\")?,
-                    '"' => f.write_str(r#"\""#)?,
-                    '\n' => f.write_str(r"\n")?,
-                    c => f.write_char(c)?,
-                }
-            }
-            f.write_char('"')?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
