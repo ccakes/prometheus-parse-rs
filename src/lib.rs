@@ -607,6 +607,9 @@ impl SampleType {
 
 fn parse_golang_float(s: &str) -> Option<f64> {
     if let Ok(value) = f64::from_str(s) {
+        if value.is_nan() && s.starts_with(['+', '-']) {
+            return None;
+        }
         return Some(value);
     }
 
@@ -1093,6 +1096,7 @@ mod tests {
             "1foo 1",
             "métrique 1",
             r#"foo{a:b="c"} 1"#,
+            "foo -NaN",
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
@@ -1221,6 +1225,8 @@ h_bucket{le="+Inf"} 2
             "0x1p",
             "0x-1p0",
             "1p0",
+            "-NaN",
+            "+nan",
         ] {
             assert_eq!(parse_golang_float(invalid), None, "{invalid}");
         }
