@@ -239,8 +239,8 @@ pub struct Scrape {
 
 fn parse_golang_float(s: &str) -> Result<f64, <f64 as std::str::FromStr>::Err> {
     match s.to_lowercase().as_str() {
-        "nan" => Ok(std::f64::NAN), // f64::parse doesn't recognize 'nan'
-        s => s.parse::<f64>(),      // f64::parse expects lowercase [+-]inf
+        "nan" => Ok(f64::NAN), // f64::parse doesn't recognize 'nan'
+        s => s.parse::<f64>(), // f64::parse expects lowercase [+-]inf
     }
 }
 
@@ -481,9 +481,9 @@ mod tests {
         assert_eq!(parse_golang_float("1.0"), Ok(1.0f64));
         assert_eq!(parse_golang_float("-1.0"), Ok(-1.0f64));
         assert!(parse_golang_float("NaN").unwrap().is_nan());
-        assert_eq!(parse_golang_float("Inf"), Ok(std::f64::INFINITY));
-        assert_eq!(parse_golang_float("+Inf"), Ok(std::f64::INFINITY));
-        assert_eq!(parse_golang_float("-Inf"), Ok(std::f64::NEG_INFINITY));
+        assert_eq!(parse_golang_float("Inf"), Ok(f64::INFINITY));
+        assert_eq!(parse_golang_float("+Inf"), Ok(f64::INFINITY));
+        assert_eq!(parse_golang_float("-Inf"), Ok(f64::NEG_INFINITY));
     }
 
     #[test]
