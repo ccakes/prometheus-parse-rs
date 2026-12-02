@@ -6,8 +6,6 @@ use std::io;
 use std::ops::Deref;
 use std::sync::LazyLock;
 
-static HELP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#\s+HELP\s+(\w+)\s+(.+)$").unwrap());
 static TYPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#\s+TYPE\s+(\w+)\s+(\w+)").unwrap());
 
@@ -60,14 +58,8 @@ impl<'a> LineInfo<'a> {
             return LineInfo::Empty;
         }
 
-        if let Some(ref caps) = HELP_RE.captures(line) {
-            return match (caps.get(1), caps.get(2)) {
-                (Some(ref metric_name), Some(ref doc)) => LineInfo::Doc {
-                    metric_name: metric_name.as_str(),
-                    doc: doc.as_str(),
-                },
-                _ => LineInfo::Ignored,
-            };
+        if let Some(doc) = LineInfo::parse_help(line) {
+            return doc;
         }
 
         if let Some(ref caps) = TYPE_RE.captures(line) {
@@ -91,6 +83,54 @@ impl<'a> LineInfo<'a> {
         }
 
         LineInfo::parse_sample(line)
+    }
+
+    fn parse_help(line: &'a str) -> Option<LineInfo<'a>> {
+        enum State {
+            Start,
+            Hash,
+            BeforeKeyword,
+            Keyword(usize),
+            BeforeName,
+            Name(usize),
+            BeforeDoc,
+        }
+
+        let mut name = "";
+        let mut state = State::Start;
+        for (i, c) in line.char_indices() {
+            state = match state {
+                State::Start if c == '#' => State::Hash,
+                State::Start => return None,
+                State::Hash if c.is_whitespace() => State::BeforeKeyword,
+                State::Hash => return None,
+                State::BeforeKeyword if c.is_whitespace() => State::BeforeKeyword,
+                State::BeforeKeyword => State::Keyword(i),
+                State::Keyword(start) if c.is_whitespace() => match &line[start..i] {
+                    "HELP" => State::BeforeName,
+                    _ => return None,
+                },
+                State::Keyword(start) => State::Keyword(start),
+                State::BeforeName if c.is_whitespace() => State::BeforeName,
+                State::BeforeName if c.is_alphanumeric() || c == '_' => State::Name(i),
+                State::BeforeName => return None,
+                State::Name(start) if c.is_alphanumeric() || c == '_' => State::Name(start),
+                State::Name(start) if c.is_whitespace() => {
+                    name = &line[start..i];
+                    State::BeforeDoc
+                }
+                State::Name(_) => return None,
+                State::BeforeDoc if c.is_whitespace() => State::BeforeDoc,
+                State::BeforeDoc => {
+                    return Some(LineInfo::Doc {
+                        metric_name: name,
+                        doc: &line[i..],
+                    })
+                }
+            };
+        }
+
+        None
     }
 
     fn parse_sample(line: &'a str) -> LineInfo<'a> {
@@ -473,6 +513,17 @@ mod tests {
                 doc: "this is a docstring"
             },
         );
+        assert_eq!(
+            LineInfo::parse("#\tHELP  foo \t this is a docstring"),
+            LineInfo::Doc {
+                metric_name: "foo",
+                doc: "this is a docstring"
+            },
+        );
+        assert_eq!(LineInfo::parse("# HELP foo"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("#HELP foo doc"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# HELPER foo doc"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# HELP foo{} doc"), LineInfo::Ignored);
         assert_eq!(
             LineInfo::parse("# TYPE foobar bazquux"),
             LineInfo::Type {
