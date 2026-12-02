@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io;
 use std::ops::Deref;
+use std::str::FromStr;
 
 use jiff::Timestamp;
 
@@ -56,7 +57,7 @@ impl Scrape {
             };
 
             // Parse value or skip
-            let Ok(fvalue) = parse_golang_float(value) else {
+            let Some(fvalue) = parse_golang_float(value) else {
                 continue;
             };
 
@@ -328,7 +329,7 @@ pub struct Sample {
 fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
     let mut labels = Labels::parse(s);
     let value = labels.0.remove(label)?;
-    let value = parse_golang_float(&value).ok()?;
+    let value = parse_golang_float(&value)?;
     Some((labels, value))
 }
 
@@ -493,11 +494,91 @@ impl SampleType {
     }
 }
 
-fn parse_golang_float(s: &str) -> Result<f64, <f64 as std::str::FromStr>::Err> {
-    match s.to_lowercase().as_str() {
-        "nan" => Ok(f64::NAN), // f64::parse doesn't recognize 'nan'
-        s => s.parse::<f64>(), // f64::parse expects lowercase [+-]inf
+fn parse_golang_float(s: &str) -> Option<f64> {
+    if let Ok(value) = f64::from_str(s) {
+        return Some(value);
     }
+
+    // Try parsing a hexadecimal floating-point number
+    let (negative, s) = match s.strip_prefix('-') {
+        Some(s) => (true, s),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    let (mantissa, exponent) = s.split_once(['p', 'P'])?;
+    let mut exponent = i64::from(exponent.parse::<i32>().ok()?);
+
+    let mut bits = 0u64;
+    let mut sticky = false;
+    let mut digits = 0;
+    let mut fraction = false;
+    for c in mantissa.chars() {
+        if c == '.' && !fraction {
+            fraction = true;
+            continue;
+        }
+
+        let digit = u64::from(c.to_digit(16)?);
+        digits += 1;
+        if bits >> 60 == 0 {
+            bits = bits << 4 | digit;
+            if fraction {
+                exponent -= 4;
+            }
+        } else {
+            sticky |= digit != 0;
+            if !fraction {
+                exponent += 4;
+            }
+        }
+    }
+
+    if digits == 0 {
+        return None;
+    }
+
+    let sign = u64::from(negative) << 63;
+    if bits == 0 {
+        return Some(f64::from_bits(sign));
+    }
+
+    let shift = bits.leading_zeros();
+    let bits = bits << shift;
+    let exponent = exponent - i64::from(shift) + 63;
+    if exponent > 1023 {
+        return Some(f64::from_bits(sign | f64::INFINITY.to_bits()));
+    }
+
+    let drop = match exponent >= -1022 {
+        true => 11,
+        false => (11 - 1022 - exponent).min(65) as u32,
+    };
+
+    let bits = u128::from(bits);
+    let kept = bits >> drop;
+    let rest = bits & ((1 << drop) - 1);
+    let half = 1 << (drop - 1);
+    let kept = match rest > half || (rest == half && (sticky || kept & 1 == 1)) {
+        true => kept + 1,
+        false => kept,
+    } as u64;
+
+    if exponent < -1022 {
+        return Some(f64::from_bits(sign | kept));
+    }
+
+    let (kept, exponent) = match kept == 1 << 53 {
+        true => (kept >> 1, exponent + 1),
+        false => (kept, exponent),
+    };
+
+    if exponent > 1023 {
+        return Some(f64::from_bits(sign | f64::INFINITY.to_bits()));
+    }
+
+    let bits = (((exponent + 1023) as u64) << 52) | (kept & ((1 << 52) - 1));
+    Some(f64::from_bits(sign | bits))
 }
 
 #[cfg(test)]
@@ -721,13 +802,121 @@ mod tests {
     }
 
     #[test]
-    fn test_golang_float() {
-        assert_eq!(parse_golang_float("1.0"), Ok(1.0f64));
-        assert_eq!(parse_golang_float("-1.0"), Ok(-1.0f64));
+    fn test_parse_float() {
+        assert_eq!(parse_golang_float("1.5"), Some(1.5));
+        assert_eq!(parse_golang_float("-Inf"), Some(f64::NEG_INFINITY));
         assert!(parse_golang_float("NaN").unwrap().is_nan());
-        assert_eq!(parse_golang_float("Inf"), Ok(f64::INFINITY));
-        assert_eq!(parse_golang_float("+Inf"), Ok(f64::INFINITY));
-        assert_eq!(parse_golang_float("-Inf"), Ok(f64::NEG_INFINITY));
+
+        assert_eq!(parse_golang_float("0x1p-2"), Some(0.25));
+        assert_eq!(parse_golang_float("0X1P+2"), Some(4.0));
+        assert_eq!(parse_golang_float("-0x1.8p1"), Some(-3.0));
+        assert_eq!(parse_golang_float("+0x10p-4"), Some(1.0));
+        assert_eq!(parse_golang_float("0x.8p1"), Some(1.0));
+        assert_eq!(parse_golang_float("0x1.p0"), Some(1.0));
+        assert_eq!(parse_golang_float("0xA.8p0"), Some(10.5));
+        assert_eq!(parse_golang_float("0xffp0"), Some(255.0));
+        assert_eq!(
+            parse_golang_float("0x0p0").map(f64::to_bits),
+            Some(0f64.to_bits())
+        );
+        assert_eq!(
+            parse_golang_float("-0x0p0").map(f64::to_bits),
+            Some((-0f64).to_bits())
+        );
+
+        assert_eq!(parse_golang_float("0x1.fffffffffffffp1023"), Some(f64::MAX));
+        assert_eq!(
+            parse_golang_float("0x1.fffffffffffff8p1023"),
+            Some(f64::INFINITY)
+        );
+        assert_eq!(parse_golang_float("0x1p1024"), Some(f64::INFINITY));
+        assert_eq!(parse_golang_float("0x1p-1022"), Some(f64::MIN_POSITIVE));
+        assert_eq!(parse_golang_float("0x1p-1074"), Some(f64::from_bits(1)));
+        assert_eq!(parse_golang_float("0x1.8p-1075"), Some(f64::from_bits(1)));
+        assert_eq!(parse_golang_float("0x1p-1075"), Some(0.0));
+        assert_eq!(
+            parse_golang_float("0x0.fffffffffffffp-1022"),
+            Some(f64::from_bits((1 << 52) - 1))
+        );
+        assert_eq!(parse_golang_float("0x1.00000000000008p0"), Some(1.0));
+        assert_eq!(
+            parse_golang_float("0x1.00000000000018p0"),
+            Some(1.0 + 2.0 * f64::EPSILON)
+        );
+        assert_eq!(
+            parse_golang_float("0x1.000000000000080000001p0"),
+            Some(1.0 + f64::EPSILON)
+        );
+        assert_eq!(
+            parse_golang_float("0x123456789abcdef0123p-8"),
+            Some(0x123456789abcdef0123u128 as f64 / 256.0)
+        );
+
+        for invalid in [
+            "0x",
+            "0xp1",
+            "0x1",
+            "0x1.2.3p0",
+            "0x1pz",
+            "0xgp0",
+            "0x1p",
+            "0x-1p0",
+            "1p0",
+        ] {
+            assert_eq!(parse_golang_float(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_parse_special_values() {
+        let scrape = r#"
+# TYPE h histogram
+h_bucket{le="1"} 1
+h_bucket{le="0x1p1"} 1.5
+h_bucket{le="+inf"} 2
+hex 0x1.8p-1
+lower_nan nan
+upper_nan NAN
+pos_inf +inf
+neg_inf -Infinity
+invalid wtf
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(s.samples.len(), 6);
+
+        let mut values = HashMap::new();
+        for sample in &s.samples {
+            values.insert(sample.metric.as_str(), &sample.value);
+        }
+
+        for name in ["lower_nan", "upper_nan"] {
+            let Value::Untyped(value) = values[name] else {
+                panic!("expected untyped value for {name}, got {:?}", values[name]);
+            };
+            assert!(value.is_nan(), "{name}");
+        }
+        assert_eq!(values["pos_inf"], &Value::Untyped(f64::INFINITY));
+        assert_eq!(values["neg_inf"], &Value::Untyped(f64::NEG_INFINITY));
+        assert_eq!(values["hex"], &Value::Untyped(0.75));
+        assert!(!values.contains_key("invalid"));
+        assert_eq!(
+            values["h"],
+            &Value::Histogram(vec![
+                HistogramCount {
+                    less_than: 1f64,
+                    count: 1f64,
+                },
+                HistogramCount {
+                    less_than: 2f64,
+                    count: 1.5f64,
+                },
+                HistogramCount {
+                    less_than: f64::INFINITY,
+                    count: 2f64,
+                },
+            ])
+        );
     }
 
     #[test]
