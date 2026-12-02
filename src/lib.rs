@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use jiff::Timestamp;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -193,18 +192,14 @@ impl Deref for Labels {
 
 impl core::fmt::Display for Labels {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
-        write!(
-            f,
-            "{}",
-            Itertools::intersperse(
-                self.iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into_iter()
-                    .map(|(k, v)| format!(r#"{}="{}""#, k, v)),
-                ",".to_string()
-            )
-            .collect::<String>()
-        )
+        let sorted = self.iter().collect::<BTreeMap<_, _>>();
+        for (i, (k, v)) in sorted.into_iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, r#"{k}="{v}""#)?;
+        }
+        Ok(())
     }
 }
 
