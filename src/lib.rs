@@ -1,11 +1,11 @@
-use jiff::Timestamp;
-
 use core::fmt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::io;
 use std::ops::Deref;
+
+use jiff::Timestamp;
 
 #[derive(Clone, Debug)]
 pub struct Scrape {
