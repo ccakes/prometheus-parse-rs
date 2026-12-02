@@ -188,7 +188,7 @@ impl<'a> LineInfo<'a> {
                     return None;
                 };
 
-                let sample_type = SampleType::parse(sample_type);
+                let sample_type = SampleType::parse(sample_type)?;
                 let (metric_name, metric_alias) = match sample_type {
                     SampleType::Histogram => (
                         Cow::Owned(format!("{metric_name}_bucket")),
@@ -564,13 +564,14 @@ enum SampleType {
 }
 
 impl SampleType {
-    fn parse(s: &str) -> Self {
+    fn parse(s: &str) -> Option<Self> {
         match s {
-            "counter" => Self::Counter,
-            "gauge" => Self::Gauge,
-            "histogram" => Self::Histogram,
-            "summary" => Self::Summary,
-            _ => Self::Untyped,
+            "counter" => Some(Self::Counter),
+            "gauge" => Some(Self::Gauge),
+            "histogram" => Some(Self::Histogram),
+            "summary" => Some(Self::Summary),
+            "untyped" => Some(Self::Untyped),
+            _ => None,
         }
     }
 }
@@ -825,13 +826,15 @@ mod tests {
         assert_eq!(LineInfo::parse("# HELPER foo doc"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# HELP foo{} doc"), LineInfo::Ignored);
         assert_eq!(
-            LineInfo::parse("# TYPE foobar bazquux"),
+            LineInfo::parse("# TYPE foobar untyped"),
             LineInfo::Type {
                 metric_name: Cow::Borrowed("foobar"),
                 metric_alias: None,
                 sample_type: SampleType::Untyped,
             },
         );
+        assert_eq!(LineInfo::parse("# TYPE foobar bazquux"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# TYPE foobar COUNTER"), LineInfo::Ignored);
         assert_eq!(
             LineInfo::parse("#\tTYPE  foo \t histogram"),
             LineInfo::Type {
