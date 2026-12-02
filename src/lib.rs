@@ -53,25 +53,43 @@ impl<'a> LineInfo<'a> {
             return LineInfo::Empty;
         }
 
-        let Some((keyword, metric_name, rest)) = LineInfo::parse_comment(line) else {
-            return LineInfo::parse_sample(line);
+        match line.strip_prefix('#') {
+            Some(comment) => LineInfo::parse_comment(Tokens(comment)),
+            None => LineInfo::parse_sample(Tokens(line)),
+        }
+        .unwrap_or(LineInfo::Ignored)
+    }
+
+    fn parse_comment(mut tokens: Tokens<'a>) -> Option<LineInfo<'a>> {
+        let (
+            Some(Token::Whitespace),
+            Some(Token::Word(keyword)),
+            Some(Token::Whitespace),
+            Some(Token::Word(metric_name)),
+            Some(Token::Whitespace),
+        ) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        )
+        else {
+            return None;
         };
 
         match keyword {
-            "HELP" => LineInfo::Doc {
+            "HELP" => Some(LineInfo::Doc {
                 metric_name,
-                doc: rest,
-            },
+                doc: tokens.0,
+            }),
             "TYPE" => {
-                let end = rest
-                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .unwrap_or(rest.len());
-                if end == 0 {
-                    return LineInfo::Ignored;
-                }
+                let Some(Token::Word(sample_type)) = tokens.next() else {
+                    return None;
+                };
 
-                let sample_type = SampleType::parse(&rest[..end]);
-                LineInfo::Type {
+                let sample_type = SampleType::parse(sample_type);
+                Some(LineInfo::Type {
                     metric_name: match sample_type {
                         SampleType::Histogram => format!("{}_bucket", metric_name),
                         _ => metric_name.to_string(),
@@ -81,121 +99,101 @@ impl<'a> LineInfo<'a> {
                         _ => None,
                     },
                     sample_type,
-                }
+                })
             }
-            _ => LineInfo::Ignored,
+            _ => None,
         }
     }
 
-    /// Parse a `# KEYWORD name rest` line into its keyword, metric name, and (non-empty) rest
-    fn parse_comment(line: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
-        enum State {
-            Start,
-            Hash,
-            BeforeKeyword,
-            Keyword(usize),
-            BeforeName,
-            Name(usize),
-            BeforeRest,
+    fn parse_sample(mut tokens: Tokens<'a>) -> Option<LineInfo<'a>> {
+        let Some(Token::Word(metric_name)) = tokens.next() else {
+            return None;
+        };
+
+        let (labels, next) = match tokens.next() {
+            Some(Token::Labels("")) => return None,
+            Some(Token::Labels(labels)) => (Some(labels), tokens.next()),
+            next => (None, next),
+        };
+
+        let (Some(Token::Whitespace), Some(Token::Word(value) | Token::Text(value))) =
+            (next, tokens.next())
+        else {
+            return None;
+        };
+
+        let timestamp = match (tokens.next(), tokens.next(), tokens.next()) {
+            (None, _, _) => None,
+            (
+                Some(Token::Whitespace),
+                Some(Token::Word(timestamp) | Token::Text(timestamp)),
+                None | Some(Token::Whitespace),
+            ) => Some(timestamp),
+            _ => return None,
+        };
+
+        Some(LineInfo::Sample {
+            metric_name,
+            labels,
+            value,
+            timestamp,
+        })
+    }
+}
+
+struct Tokens<'a>(&'a str);
+
+impl<'a> Tokens<'a> {
+    fn take_while(&mut self, f: impl Fn(char) -> bool) -> &'a str {
+        let mut end = self.0.len();
+        for (i, c) in self.0.char_indices() {
+            if !f(c) {
+                end = i;
+                break;
+            }
         }
 
-        let (mut keyword, mut name) = ("", "");
-        let mut state = State::Start;
-        for (i, c) in line.char_indices() {
-            state = match state {
-                State::Start if c == '#' => State::Hash,
-                State::Start => return None,
-                State::Hash if c.is_whitespace() => State::BeforeKeyword,
-                State::Hash => return None,
-                State::BeforeKeyword if c.is_whitespace() => State::BeforeKeyword,
-                State::BeforeKeyword => State::Keyword(i),
-                State::Keyword(start) if c.is_whitespace() => {
-                    keyword = &line[start..i];
-                    State::BeforeName
-                }
-                State::Keyword(start) => State::Keyword(start),
-                State::BeforeName if c.is_whitespace() => State::BeforeName,
-                State::BeforeName if c.is_alphanumeric() || c == '_' => State::Name(i),
-                State::BeforeName => return None,
-                State::Name(start) if c.is_alphanumeric() || c == '_' => State::Name(start),
-                State::Name(start) if c.is_whitespace() => {
-                    name = &line[start..i];
-                    State::BeforeRest
-                }
-                State::Name(_) => return None,
-                State::BeforeRest if c.is_whitespace() => State::BeforeRest,
-                State::BeforeRest => return Some((keyword, name, &line[i..])),
+        let (taken, rest) = self.0.split_at(end);
+        self.0 = rest;
+        taken
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let first = self.0.chars().next()?;
+        if first.is_whitespace() {
+            self.take_while(char::is_whitespace);
+            return Some(Token::Whitespace);
+        }
+
+        if first == '{' {
+            let Some(end) = self.0.find('}') else {
+                return Some(Token::Text(self.take_while(|c| !c.is_whitespace())));
             };
+            let labels = &self.0[1..end];
+            self.0 = &self.0[end + 1..];
+            return Some(Token::Labels(labels));
         }
 
-        None
-    }
-
-    fn parse_sample(line: &'a str) -> LineInfo<'a> {
-        enum State {
-            Name,
-            Labels(usize),
-            LabelsEnd,
-            BeforeValue,
-            Value(usize),
-            BeforeTimestamp,
-            Timestamp(usize),
-            Done,
-        }
-
-        let (mut name, mut labels, mut value, mut timestamp) = ("", None, "", None);
-        let mut state = State::Name;
-        // A trailing space terminates the last token, so every state transition happens in the loop
-        for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
-            state = match state {
-                State::Name if c.is_alphanumeric() || c == '_' => State::Name,
-                State::Name if i == 0 => return LineInfo::Ignored,
-                State::Name => {
-                    name = &line[..i];
-                    match c {
-                        '{' => State::Labels(i + 1),
-                        c if c.is_whitespace() => State::BeforeValue,
-                        _ => return LineInfo::Ignored,
-                    }
-                }
-                State::Labels(start) if c == '}' => {
-                    if i == start {
-                        return LineInfo::Ignored;
-                    }
-                    labels = Some(&line[start..i]);
-                    State::LabelsEnd
-                }
-                State::Labels(start) => State::Labels(start),
-                State::LabelsEnd if c.is_whitespace() => State::BeforeValue,
-                State::LabelsEnd => return LineInfo::Ignored,
-                State::BeforeValue if c.is_whitespace() => State::BeforeValue,
-                State::BeforeValue => State::Value(i),
-                State::Value(start) if c.is_whitespace() => {
-                    value = &line[start..i];
-                    State::BeforeTimestamp
-                }
-                State::Value(start) => State::Value(start),
-                State::BeforeTimestamp if c.is_whitespace() => State::BeforeTimestamp,
-                State::BeforeTimestamp => State::Timestamp(i),
-                State::Timestamp(start) if c.is_whitespace() => {
-                    timestamp = Some(&line[start..i]);
-                    State::Done
-                }
-                State::Timestamp(start) => State::Timestamp(start),
-                State::Done => break,
-            };
-        }
-
-        match state {
-            State::BeforeTimestamp | State::Done => LineInfo::Sample {
-                metric_name: name,
-                labels,
-                value,
-                timestamp,
-            },
-            _ => LineInfo::Ignored,
+        let text = self.take_while(|c| !c.is_whitespace() && c != '{');
+        match text
+            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .is_empty()
+        {
+            true => Some(Token::Word(text)),
+            false => Some(Token::Text(text)),
         }
     }
+}
+
+enum Token<'a> {
+    Whitespace,
+    Word(&'a str),
+    Labels(&'a str),
+    Text(&'a str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -468,6 +466,17 @@ mod tests {
         assert_eq!(LineInfo::parse("foo{} 2"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo{bar=baz}2"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("foo{bar=baz 2"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("foo 2{bar}"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("foo 2 1543182234{"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("foo{bar=\"baz quux\"} 2"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some("bar=\"baz quux\""),
+                timestamp: None,
+            }
+        );
         assert_eq!(
             LineInfo::parse("foo{bar=baz}\t2  1543182234 trailing"),
             LineInfo::Sample {
@@ -539,13 +548,14 @@ mod tests {
             },
         );
         assert_eq!(
-            LineInfo::parse("# TYPE foo counter-ish trailing"),
+            LineInfo::parse("# TYPE foo counter trailing"),
             LineInfo::Type {
                 metric_name: "foo".to_string(),
                 metric_alias: None,
                 sample_type: SampleType::Counter,
             },
         );
+        assert_eq!(LineInfo::parse("# TYPE foo counter-ish"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# TYPE foo"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# TYPE foo -counter"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# a comment"), LineInfo::Ignored);
