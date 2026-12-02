@@ -181,7 +181,8 @@ impl<'a> LineInfo<'a> {
         };
 
         let metric_name = match metric_name {
-            Token::Word(name) => Cow::Borrowed(name),
+            Token::Word(name) if is_legacy_metric_name(name) => Cow::Borrowed(name),
+            Token::Word(_) => return None,
             Token::Quoted(name) => Cow::Owned(unescape(name, Escaping::Quoted)?),
             Token::Whitespace | Token::Labels(_) | Token::Text(_) => return None,
         };
@@ -217,7 +218,7 @@ impl<'a> LineInfo<'a> {
 
     fn parse_sample(mut tokens: Tokens<'a>) -> Option<Self> {
         let (metric_name, labels) = match tokens.next() {
-            Some(Token::Word(metric_name)) => {
+            Some(Token::Word(metric_name)) if is_legacy_metric_name(metric_name) => {
                 let rest = tokens.0.trim_start();
                 if !rest.starts_with('{') {
                     (Cow::Borrowed(metric_name), None)
@@ -230,7 +231,9 @@ impl<'a> LineInfo<'a> {
                 }
             }
             Some(Token::Labels(labels)) => split_quoted_metric_name(labels)?,
-            Some(Token::Whitespace | Token::Quoted(_) | Token::Text(_)) | None => return None,
+            Some(Token::Word(_) | Token::Whitespace | Token::Quoted(_) | Token::Text(_)) | None => {
+                return None;
+            }
         };
 
         let value = match tokens.next() {
@@ -273,6 +276,16 @@ fn split_quoted_metric_name(labels: &str) -> Option<(Cow<'_, str>, Option<&str>)
     }
 
     Some((Cow::Owned(unescape(metric_name, Escaping::Quoted)?), labels))
+}
+
+fn is_legacy_metric_name(name: &str) -> bool {
+    for (i, c) in name.char_indices() {
+        if !(c.is_ascii_alphabetic() || c == '_' || c == ':' || (i > 0 && c.is_ascii_digit())) {
+            return false;
+        }
+    }
+
+    !name.is_empty()
 }
 
 struct Tokens<'a>(&'a str);
@@ -421,7 +434,11 @@ impl Labels {
                 }
                 None => {
                     let (name, value) = pair.split_once('=')?;
-                    (name.trim().to_string(), value)
+                    let name = name.trim();
+                    if !is_legacy_label_name(name) {
+                        return None;
+                    }
+                    (name.to_string(), value)
                 }
             };
 
@@ -914,6 +931,22 @@ mod tests {
             LineInfo::Ignored
         );
         assert_eq!(LineInfo::parse(r#"{"foo\tbar"} 1"#), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("1foo 1"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("métrique 1"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# HELP 1foo doc"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("# TYPE métrique counter"),
+            LineInfo::Ignored
+        );
+        assert_eq!(
+            LineInfo::parse(":foo_1 1"),
+            LineInfo::Sample {
+                metric_name: ":foo_1".into(),
+                value: "1",
+                labels: None,
+                timestamp: None,
+            }
+        );
         assert_eq!(
             LineInfo::parse("job:http_requests:rate5m{job=\"api\"} 2.5"),
             LineInfo::Sample {
@@ -1017,6 +1050,10 @@ mod tests {
             r#""foo\tbar"="baz""#,
             r#"foo="1",foo="2""#,
             r#"foo="1","foo"="2""#,
+            r#"1foo="bar""#,
+            r#"foo:bar="baz""#,
+            r#"foo-bar="baz""#,
+            r#"föo="bar""#,
             ",",
             "===",
             "foo",
@@ -1053,6 +1090,9 @@ mod tests {
             r#"foo{a="\t"} 1"#,
             r#"{"foo\tbar"} 1"#,
             r#"foo{a="1",b="2",a="3"} 1"#,
+            "1foo 1",
+            "métrique 1",
+            r#"foo{a:b="c"} 1"#,
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
