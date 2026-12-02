@@ -283,7 +283,7 @@ impl Labels {
             labels.insert(
                 name.to_string(),
                 match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-                    Some(quoted) => unescape(quoted),
+                    Some(quoted) => unescape(quoted, Escaping::LabelValue),
                     None => value.to_string(),
                 },
             );
@@ -297,7 +297,7 @@ impl Labels {
     }
 }
 
-fn unescape(s: &str) -> String {
+fn unescape(s: &str, escaping: Escaping) -> String {
     let mut unescaped = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -308,7 +308,8 @@ fn unescape(s: &str) -> String {
 
         match chars.next() {
             Some('n') => unescaped.push('\n'),
-            Some(c @ ('\\' | '"')) => unescaped.push(c),
+            Some('\\') => unescaped.push('\\'),
+            Some('"') if matches!(escaping, Escaping::LabelValue) => unescaped.push('"'),
             Some(c) => {
                 unescaped.push('\\');
                 unescaped.push(c);
@@ -318,6 +319,11 @@ fn unescape(s: &str) -> String {
     }
 
     unescaped
+}
+
+enum Escaping {
+    LabelValue,
+    Help,
 }
 
 impl Deref for Labels {
@@ -404,11 +410,8 @@ impl Scrape {
         for read_line in lines {
             let line = read_line?;
             match LineInfo::parse(&line) {
-                LineInfo::Doc {
-                    ref metric_name,
-                    ref doc,
-                } => {
-                    docs.insert(metric_name.to_string(), doc.to_string());
+                LineInfo::Doc { metric_name, doc } => {
+                    docs.insert(metric_name.to_string(), unescape(doc, Escaping::Help));
                 }
                 LineInfo::Type {
                     ref metric_name,
@@ -813,6 +816,20 @@ rpc_duration_seconds_count 2693
         assert_eq!(
             msdos.labels.get("error"),
             Some("Cannot find file:\n\"FILE.TXT\"")
+        );
+    }
+
+    #[test]
+    fn test_parse_help_escapes() {
+        let scrape = r#"
+# HELP foo Path like C:\\DIR\nsecond line, with \"quotes\" and \t kept
+foo 1
+"#;
+        let br = io::BufReader::new(scrape.as_bytes());
+        let s = Scrape::parse(br.lines()).unwrap();
+        assert_eq!(
+            s.docs.get("foo").map(String::as_str),
+            Some("Path like C:\\DIR\nsecond line, with \\\"quotes\\\" and \\t kept")
         );
     }
 
