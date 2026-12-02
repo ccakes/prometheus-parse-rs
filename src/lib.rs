@@ -331,18 +331,6 @@ fn parse_bucket(s: &str, label: &str) -> Option<(Labels, f64)> {
     Some((labels, value))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistogramCount {
-    pub less_than: f64,
-    pub count: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SummaryCount {
-    pub quantile: f64,
-    pub count: f64,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Labels(HashMap<String, String>);
 
@@ -469,6 +457,18 @@ impl Value {
             ss.push(s)
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistogramCount {
+    pub less_than: f64,
+    pub count: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummaryCount {
+    pub quantile: f64,
+    pub count: f64,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
