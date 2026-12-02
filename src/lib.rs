@@ -92,7 +92,7 @@ impl<'a> LineInfo<'a> {
         }
         match SAMPLE_RE.captures(line) {
             Some(ref caps) => {
-                return match (
+                match (
                     caps.name("name"),
                     caps.name("labels"),
                     caps.name("value"),
@@ -105,7 +105,7 @@ impl<'a> LineInfo<'a> {
                         timestamp: timestamp.map(|c| c.as_str()),
                     },
                     _ => LineInfo::Ignored,
-                };
+                }
             }
             None => LineInfo::Ignored,
         }
@@ -260,10 +260,7 @@ impl Scrape {
         let mut samples: Vec<Sample> = vec![];
 
         for read_line in lines {
-            let line = match read_line {
-                Ok(line) => line,
-                Err(e) => return Err(e),
-            };
+            let line = read_line?;
             match LineInfo::parse(&line) {
                 LineInfo::Doc {
                     ref metric_name,
@@ -530,11 +527,11 @@ rpc_duration_seconds_count 2693
         let s = Scrape::parse(br.lines()).unwrap();
         assert_eq!(s.samples.len(), 11);
 
-        fn assert_match_sample<'a, F>(samples: &'a Vec<Sample>, f: F) -> &'a Sample
+        fn assert_match_sample<'a, F>(samples: &'a [Sample], f: F) -> &'a Sample
         where
             for<'r> F: FnMut(&'r &'a Sample) -> bool,
         {
-            samples.iter().filter(f).next().as_ref().unwrap()
+            samples.iter().find(f).as_ref().unwrap()
         }
         assert_eq!(
             assert_match_sample(&s.samples, |s| s.metric == "http_requests_total"
@@ -598,11 +595,11 @@ rpc_duration_seconds_count{service="backup",code="400"} 2693 1395066363000
         let s = Scrape::parse(br.lines()).unwrap();
         assert_eq!(s.samples.len(), 6);
 
-        fn assert_match_sample<'a, F>(samples: &'a Vec<Sample>, f: F) -> &'a Sample
+        fn assert_match_sample<'a, F>(samples: &'a [Sample], f: F) -> &'a Sample
         where
             for<'r> F: FnMut(&'r &'a Sample) -> bool,
         {
-            samples.iter().filter(f).next().as_ref().unwrap()
+            samples.iter().find(f).as_ref().unwrap()
         }
         assert_eq!(
             assert_match_sample(&s.samples, |s| s.metric == "http_request_duration_seconds"
