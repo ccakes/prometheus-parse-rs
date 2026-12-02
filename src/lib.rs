@@ -1,13 +1,8 @@
 use jiff::Timestamp;
-use regex::Regex;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Deref;
-use std::sync::LazyLock;
-
-static TYPE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#\s+TYPE\s+(\w+)\s+(\w+)").unwrap());
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum LineInfo<'a> {
@@ -58,34 +53,42 @@ impl<'a> LineInfo<'a> {
             return LineInfo::Empty;
         }
 
-        if let Some(doc) = LineInfo::parse_help(line) {
-            return doc;
-        }
+        let Some((keyword, metric_name, rest)) = LineInfo::parse_comment(line) else {
+            return LineInfo::parse_sample(line);
+        };
 
-        if let Some(ref caps) = TYPE_RE.captures(line) {
-            return match (caps.get(1), caps.get(2)) {
-                (Some(ref metric_name), Some(ref sample_type)) => {
-                    let sample_type = SampleType::parse(sample_type.as_str());
-                    LineInfo::Type {
-                        metric_name: match sample_type {
-                            SampleType::Histogram => format!("{}_bucket", metric_name.as_str()),
-                            _ => metric_name.as_str().to_string(),
-                        },
-                        metric_alias: match sample_type {
-                            SampleType::Histogram => Some(metric_name.as_str().to_string()),
-                            _ => None,
-                        },
-                        sample_type,
-                    }
+        match keyword {
+            "HELP" => LineInfo::Doc {
+                metric_name,
+                doc: rest,
+            },
+            "TYPE" => {
+                let end = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if end == 0 {
+                    return LineInfo::Ignored;
                 }
-                _ => LineInfo::Ignored,
-            };
-        }
 
-        LineInfo::parse_sample(line)
+                let sample_type = SampleType::parse(&rest[..end]);
+                LineInfo::Type {
+                    metric_name: match sample_type {
+                        SampleType::Histogram => format!("{}_bucket", metric_name),
+                        _ => metric_name.to_string(),
+                    },
+                    metric_alias: match sample_type {
+                        SampleType::Histogram => Some(metric_name.to_string()),
+                        _ => None,
+                    },
+                    sample_type,
+                }
+            }
+            _ => LineInfo::Ignored,
+        }
     }
 
-    fn parse_help(line: &'a str) -> Option<LineInfo<'a>> {
+    /// Parse a `# KEYWORD name rest` line into its keyword, metric name, and (non-empty) rest
+    fn parse_comment(line: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
         enum State {
             Start,
             Hash,
@@ -93,10 +96,10 @@ impl<'a> LineInfo<'a> {
             Keyword(usize),
             BeforeName,
             Name(usize),
-            BeforeDoc,
+            BeforeRest,
         }
 
-        let mut name = "";
+        let (mut keyword, mut name) = ("", "");
         let mut state = State::Start;
         for (i, c) in line.char_indices() {
             state = match state {
@@ -106,10 +109,10 @@ impl<'a> LineInfo<'a> {
                 State::Hash => return None,
                 State::BeforeKeyword if c.is_whitespace() => State::BeforeKeyword,
                 State::BeforeKeyword => State::Keyword(i),
-                State::Keyword(start) if c.is_whitespace() => match &line[start..i] {
-                    "HELP" => State::BeforeName,
-                    _ => return None,
-                },
+                State::Keyword(start) if c.is_whitespace() => {
+                    keyword = &line[start..i];
+                    State::BeforeName
+                }
                 State::Keyword(start) => State::Keyword(start),
                 State::BeforeName if c.is_whitespace() => State::BeforeName,
                 State::BeforeName if c.is_alphanumeric() || c == '_' => State::Name(i),
@@ -117,16 +120,11 @@ impl<'a> LineInfo<'a> {
                 State::Name(start) if c.is_alphanumeric() || c == '_' => State::Name(start),
                 State::Name(start) if c.is_whitespace() => {
                     name = &line[start..i];
-                    State::BeforeDoc
+                    State::BeforeRest
                 }
                 State::Name(_) => return None,
-                State::BeforeDoc if c.is_whitespace() => State::BeforeDoc,
-                State::BeforeDoc => {
-                    return Some(LineInfo::Doc {
-                        metric_name: name,
-                        doc: &line[i..],
-                    })
-                }
+                State::BeforeRest if c.is_whitespace() => State::BeforeRest,
+                State::BeforeRest => return Some((keyword, name, &line[i..])),
             };
         }
 
@@ -532,6 +530,25 @@ mod tests {
                 sample_type: SampleType::Untyped,
             },
         );
+        assert_eq!(
+            LineInfo::parse("#\tTYPE  foo \t histogram"),
+            LineInfo::Type {
+                metric_name: "foo_bucket".to_string(),
+                metric_alias: Some("foo".to_string()),
+                sample_type: SampleType::Histogram,
+            },
+        );
+        assert_eq!(
+            LineInfo::parse("# TYPE foo counter-ish trailing"),
+            LineInfo::Type {
+                metric_name: "foo".to_string(),
+                metric_alias: None,
+                sample_type: SampleType::Counter,
+            },
+        );
+        assert_eq!(LineInfo::parse("# TYPE foo"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# TYPE foo -counter"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("# a comment"), LineInfo::Ignored);
     }
 
     fn pair_to_string(pair: &(&str, &str)) -> (String, String) {
