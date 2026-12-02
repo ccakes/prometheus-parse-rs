@@ -426,14 +426,12 @@ impl Labels {
                 return None;
             }
 
-            let value = value.trim();
-            labels.insert(
-                name,
-                match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-                    Some(quoted) => unescape(quoted, Escaping::Quoted),
-                    None => value.to_string(),
-                },
-            );
+            let (value, rest) = split_quoted(value.trim())?;
+            if !rest.is_empty() {
+                return None;
+            }
+
+            labels.insert(name, unescape(value, Escaping::Quoted));
         }
 
         Some(Self(labels))
@@ -934,13 +932,7 @@ mod tests {
     #[test]
     fn test_labels_parse() {
         assert_eq!(
-            Labels::parse("foo=bar"),
-            Some(Labels(
-                [("foo", "bar")].iter().map(pair_to_string).collect()
-            ))
-        );
-        assert_eq!(
-            Labels::parse("foo=bar,"),
+            Labels::parse(r#"foo="bar","#),
             Some(Labels(
                 [("foo", "bar")].iter().map(pair_to_string).collect()
             ))
@@ -996,9 +988,15 @@ mod tests {
         );
 
         for invalid in [
-            ",foo=bar",
-            "=,foo=bar,",
-            "foo=bar,,",
+            "foo=bar",
+            r#"foo=bar""#,
+            r#"foo="bar"#,
+            r#"foo="bar"baz"#,
+            r#"foo="bar" "baz""#,
+            r#"foo="bar\""#,
+            r#",foo="bar""#,
+            r#"=,foo="bar","#,
+            r#"foo="bar",,"#,
             ",",
             "===",
             "foo",
@@ -1030,6 +1028,8 @@ mod tests {
             r#"foo{a="b",,} 1"#,
             r#"foo{a} 1"#,
             r#"foo{="b"} 1"#,
+            r#"foo{a=b} 1"#,
+            r#"foo{a="b"c} 1"#,
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
