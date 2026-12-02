@@ -239,7 +239,7 @@ impl<'a> LineInfo<'a> {
             (
                 Some(Token::Whitespace),
                 Some(Token::Word(timestamp) | Token::Text(timestamp)),
-                None | Some(Token::Whitespace),
+                None,
             ) => Some(timestamp),
             _ => return None,
         };
@@ -744,7 +744,7 @@ mod tests {
             }
         );
         assert_eq!(
-            LineInfo::parse("foo{bar=baz}\t2  1543182234 trailing"),
+            LineInfo::parse("foo{bar=baz}\t2  1543182234\t"),
             LineInfo::Sample {
                 metric_name: "foo".into(),
                 value: "2",
@@ -752,6 +752,11 @@ mod tests {
                 timestamp: Some("1543182234"),
             }
         );
+        assert_eq!(
+            LineInfo::parse("foo{bar=baz} 2 1543182234 trailing"),
+            LineInfo::Ignored
+        );
+        assert_eq!(LineInfo::parse("foo 2 1543182234 5"), LineInfo::Ignored);
         assert_eq!(
             LineInfo::parse("foo 2 1543182234"),
             LineInfo::Sample {
