@@ -106,7 +106,7 @@ impl Scrape {
                 }
                 (ty, labels) => samples.push(Sample {
                     metric: metric_name.to_string(),
-                    labels: labels.map_or_else(Labels::new, Labels::parse),
+                    labels: labels.map_or_else(Labels::default, Labels::parse),
                     value: match ty {
                         Some(SampleType::Counter) => Value::Counter(fvalue),
                         Some(SampleType::Gauge) => Value::Gauge(fvalue),
@@ -343,14 +343,10 @@ pub struct SummaryCount {
     pub count: f64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Labels(HashMap<String, String>);
 
 impl Labels {
-    fn new() -> Self {
-        Self(HashMap::new())
-    }
-
     fn parse(s: &str) -> Self {
         let mut labels = HashMap::new();
         let mut rest = Some(s);
