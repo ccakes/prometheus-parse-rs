@@ -214,14 +214,16 @@ impl<'a> LineInfo<'a> {
             next = tokens.next();
         }
 
-        let (labels, next) = match next {
-            Some(Token::Labels(labels)) => (Some(labels), tokens.next()),
-            next => (None, next),
+        let (labels, value) = match next {
+            Some(Token::Labels(labels)) => match tokens.next() {
+                Some(Token::Whitespace) => (Some(labels), tokens.next()),
+                value => (Some(labels), value),
+            },
+            Some(Token::Whitespace) => (None, tokens.next()),
+            Some(Token::Word(_) | Token::Text(_)) | None => return None,
         };
 
-        let (Some(Token::Whitespace), Some(Token::Word(value) | Token::Text(value))) =
-            (next, tokens.next())
-        else {
+        let Some(Token::Word(value) | Token::Text(value)) = value else {
             return None;
         };
 
@@ -622,7 +624,19 @@ mod tests {
                 timestamp: None,
             }
         );
-        assert_eq!(LineInfo::parse("foo{bar=baz}2"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("foo{bar=baz}2 1543182234"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some("bar=baz"),
+                timestamp: Some("1543182234"),
+            }
+        );
+        assert_eq!(
+            LineInfo::parse("foo{bar=baz}{quux=nonce} 2"),
+            LineInfo::Ignored
+        );
         assert_eq!(LineInfo::parse("foo{bar=baz 2"), LineInfo::Ignored);
         assert_eq!(
             LineInfo::parse("foo \t{bar=\"baz\"} 2 1543182234"),
