@@ -10,10 +10,6 @@ static HELP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#\s+HELP\s+(\w+)\s+(.+)$").unwrap());
 static TYPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#\s+TYPE\s+(\w+)\s+(\w+)").unwrap());
-static SAMPLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<name>\w+)(\{(?P<labels>[^}]+)\})?\s+(?P<value>\S+)(\s+(?P<timestamp>\S+))?")
-        .unwrap()
-});
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum LineInfo<'a> {
@@ -63,6 +59,7 @@ impl<'a> LineInfo<'a> {
         if line.is_empty() {
             return LineInfo::Empty;
         }
+
         if let Some(ref caps) = HELP_RE.captures(line) {
             return match (caps.get(1), caps.get(2)) {
                 (Some(ref metric_name), Some(ref doc)) => LineInfo::Doc {
@@ -72,6 +69,7 @@ impl<'a> LineInfo<'a> {
                 _ => LineInfo::Ignored,
             };
         }
+
         if let Some(ref caps) = TYPE_RE.captures(line) {
             return match (caps.get(1), caps.get(2)) {
                 (Some(ref metric_name), Some(ref sample_type)) => {
@@ -91,24 +89,73 @@ impl<'a> LineInfo<'a> {
                 _ => LineInfo::Ignored,
             };
         }
-        match SAMPLE_RE.captures(line) {
-            Some(ref caps) => {
-                match (
-                    caps.name("name"),
-                    caps.name("labels"),
-                    caps.name("value"),
-                    caps.name("timestamp"),
-                ) {
-                    (Some(ref name), labels, Some(ref value), timestamp) => LineInfo::Sample {
-                        metric_name: name.as_str(),
-                        labels: labels.map(|c| c.as_str()),
-                        value: value.as_str(),
-                        timestamp: timestamp.map(|c| c.as_str()),
-                    },
-                    _ => LineInfo::Ignored,
+
+        LineInfo::parse_sample(line)
+    }
+
+    fn parse_sample(line: &'a str) -> LineInfo<'a> {
+        enum State {
+            Name,
+            Labels(usize),
+            LabelsEnd,
+            BeforeValue,
+            Value(usize),
+            BeforeTimestamp,
+            Timestamp(usize),
+            Done,
+        }
+
+        let (mut name, mut labels, mut value, mut timestamp) = ("", None, "", None);
+        let mut state = State::Name;
+        // A trailing space terminates the last token, so every state transition happens in the loop
+        for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+            state = match state {
+                State::Name if c.is_alphanumeric() || c == '_' => State::Name,
+                State::Name if i == 0 => return LineInfo::Ignored,
+                State::Name => {
+                    name = &line[..i];
+                    match c {
+                        '{' => State::Labels(i + 1),
+                        c if c.is_whitespace() => State::BeforeValue,
+                        _ => return LineInfo::Ignored,
+                    }
                 }
-            }
-            None => LineInfo::Ignored,
+                State::Labels(start) if c == '}' => {
+                    if i == start {
+                        return LineInfo::Ignored;
+                    }
+                    labels = Some(&line[start..i]);
+                    State::LabelsEnd
+                }
+                State::Labels(start) => State::Labels(start),
+                State::LabelsEnd if c.is_whitespace() => State::BeforeValue,
+                State::LabelsEnd => return LineInfo::Ignored,
+                State::BeforeValue if c.is_whitespace() => State::BeforeValue,
+                State::BeforeValue => State::Value(i),
+                State::Value(start) if c.is_whitespace() => {
+                    value = &line[start..i];
+                    State::BeforeTimestamp
+                }
+                State::Value(start) => State::Value(start),
+                State::BeforeTimestamp if c.is_whitespace() => State::BeforeTimestamp,
+                State::BeforeTimestamp => State::Timestamp(i),
+                State::Timestamp(start) if c.is_whitespace() => {
+                    timestamp = Some(&line[start..i]);
+                    State::Done
+                }
+                State::Timestamp(start) => State::Timestamp(start),
+                State::Done => break,
+            };
+        }
+
+        match state {
+            State::BeforeTimestamp | State::Done => LineInfo::Sample {
+                metric_name: name,
+                labels,
+                value,
+                timestamp,
+            },
+            _ => LineInfo::Ignored,
         }
     }
 }
@@ -379,6 +426,19 @@ mod tests {
             }
         );
         assert_eq!(LineInfo::parse("foo=2"), LineInfo::Ignored,);
+        assert_eq!(LineInfo::parse("foo"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("foo{} 2"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("foo{bar=baz}2"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("foo{bar=baz 2"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("foo{bar=baz}\t2  1543182234 trailing"),
+            LineInfo::Sample {
+                metric_name: "foo",
+                value: "2",
+                labels: Some("bar=baz"),
+                timestamp: Some("1543182234"),
+            }
+        );
         assert_eq!(
             LineInfo::parse("foo 2 1543182234"),
             LineInfo::Sample {
