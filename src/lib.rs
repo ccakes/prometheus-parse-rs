@@ -368,13 +368,13 @@ pub enum Value {
 
 impl Value {
     fn push_histogram(&mut self, h: HistogramCount) {
-        if let &mut Self::Histogram(ref mut hs) = self {
+        if let Self::Histogram(hs) = self {
             hs.push(h)
         }
     }
 
     fn push_summary(&mut self, s: SummaryCount) {
-        if let &mut Self::Summary(ref mut ss) = self {
+        if let Self::Summary(ss) = self {
             ss.push(s)
         }
     }
@@ -415,18 +415,18 @@ impl Scrape {
                     docs.insert(metric_name.to_string(), unescape(doc, Escaping::Help));
                 }
                 LineInfo::Type {
-                    ref metric_name,
-                    ref metric_alias,
-                    ref sample_type,
+                    metric_name,
+                    metric_alias,
+                    sample_type,
                 } => {
-                    types.insert(metric_name.to_string(), *sample_type);
+                    types.insert(metric_name.to_string(), sample_type);
                     if let Some(alias) = metric_alias.as_ref() {
-                        aliases.insert(metric_name.to_string(), alias.to_string());
+                        aliases.insert(metric_name, alias.to_string());
                     }
                 }
                 LineInfo::Sample {
                     metric_name,
-                    ref labels,
+                    labels,
                     value,
                     timestamp,
                 } => {
@@ -482,7 +482,7 @@ impl Scrape {
                         }
                         (ty, labels) => samples.push(Sample {
                             metric: metric_name.to_string(),
-                            labels: labels.map_or(Labels::new(), Labels::parse),
+                            labels: labels.map_or_else(Labels::new, Labels::parse),
                             value: match ty {
                                 Some(SampleType::Counter) => Value::Counter(fvalue),
                                 Some(SampleType::Gauge) => Value::Gauge(fvalue),
