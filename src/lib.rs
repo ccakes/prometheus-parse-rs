@@ -6,6 +6,122 @@ use std::fmt::Write;
 use std::io;
 use std::ops::Deref;
 
+#[derive(Clone, Debug)]
+pub struct Scrape {
+    pub docs: HashMap<String, String>,
+    pub samples: Vec<Sample>,
+}
+
+impl Scrape {
+    pub fn parse(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Self> {
+        Self::parse_at(lines, Timestamp::now())
+    }
+
+    pub fn parse_at(
+        lines: impl Iterator<Item = io::Result<String>>,
+        sample_time: Timestamp,
+    ) -> io::Result<Self> {
+        let mut docs: HashMap<String, String> = HashMap::new();
+        let mut types: HashMap<String, SampleType> = HashMap::new();
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        let mut buckets: HashMap<(String, String), Sample> = HashMap::new();
+        let mut samples: Vec<Sample> = vec![];
+
+        for read_line in lines {
+            let line = read_line?;
+            let (metric_name, labels, value, timestamp) = match LineInfo::parse(&line) {
+                LineInfo::Doc { metric_name, doc } => {
+                    docs.insert(metric_name.to_string(), unescape(doc, Escaping::Help));
+                    continue;
+                }
+                LineInfo::Type {
+                    metric_name,
+                    metric_alias,
+                    sample_type,
+                } => {
+                    types.insert(metric_name.to_string(), sample_type);
+                    if let Some(alias) = metric_alias.as_ref() {
+                        aliases.insert(metric_name, alias.to_string());
+                    }
+                    continue;
+                }
+                LineInfo::Sample {
+                    metric_name,
+                    labels,
+                    value,
+                    timestamp,
+                } => (metric_name, labels, value, timestamp),
+                _ => continue,
+            };
+
+            // Parse value or skip
+            let Ok(fvalue) = parse_golang_float(value) else {
+                continue;
+            };
+
+            // Parse timestamp or use given sample time
+            let timestamp = if let Some(time) = timestamp
+                .and_then(|x| x.parse::<i64>().ok())
+                .and_then(|ts_millis| Timestamp::from_millisecond(ts_millis).ok())
+            {
+                time
+            } else {
+                sample_time
+            };
+            match (types.get(metric_name), labels) {
+                (Some(SampleType::Histogram), Some(labels)) => {
+                    if let Some((labels, lt)) = parse_bucket(labels, "le") {
+                        let sample = buckets
+                            .entry((metric_name.to_string(), labels.to_string()))
+                            .or_insert_with(|| Sample {
+                                metric: aliases
+                                    .get(metric_name)
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| metric_name.to_string()),
+                                labels,
+                                value: Value::Histogram(vec![]),
+                                timestamp,
+                            });
+                        sample.value.push_histogram(HistogramCount {
+                            less_than: lt,
+                            count: fvalue,
+                        })
+                    }
+                }
+                (Some(SampleType::Summary), Some(labels)) => {
+                    if let Some((labels, q)) = parse_bucket(labels, "quantile") {
+                        let sample = buckets
+                            .entry((metric_name.to_string(), labels.to_string()))
+                            .or_insert_with(|| Sample {
+                                metric: metric_name.to_string(),
+                                labels,
+                                value: Value::Summary(vec![]),
+                                timestamp,
+                            });
+                        sample.value.push_summary(SummaryCount {
+                            quantile: q,
+                            count: fvalue,
+                        })
+                    }
+                }
+                (ty, labels) => samples.push(Sample {
+                    metric: metric_name.to_string(),
+                    labels: labels.map_or_else(Labels::new, Labels::parse),
+                    value: match ty {
+                        Some(SampleType::Counter) => Value::Counter(fvalue),
+                        Some(SampleType::Gauge) => Value::Gauge(fvalue),
+                        _ => Value::Untyped(fvalue),
+                    },
+                    timestamp,
+                }),
+            };
+        }
+
+        samples.extend(buckets.drain().map(|(_k, v)| v));
+        Ok(Self { docs, samples })
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum LineInfo<'a> {
     Doc {
@@ -25,27 +141,6 @@ pub enum LineInfo<'a> {
     },
     Empty,
     Ignored,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-pub enum SampleType {
-    Counter,
-    Gauge,
-    Histogram,
-    Summary,
-    Untyped,
-}
-
-impl SampleType {
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "counter" => Self::Counter,
-            "gauge" => Self::Gauge,
-            "histogram" => Self::Histogram,
-            "summary" => Self::Summary,
-            _ => Self::Untyped,
-        }
-    }
 }
 
 impl<'a> LineInfo<'a> {
@@ -380,126 +475,31 @@ impl Value {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Scrape {
-    pub docs: HashMap<String, String>,
-    pub samples: Vec<Sample>,
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub enum SampleType {
+    Counter,
+    Gauge,
+    Histogram,
+    Summary,
+    Untyped,
+}
+
+impl SampleType {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "counter" => Self::Counter,
+            "gauge" => Self::Gauge,
+            "histogram" => Self::Histogram,
+            "summary" => Self::Summary,
+            _ => Self::Untyped,
+        }
+    }
 }
 
 fn parse_golang_float(s: &str) -> Result<f64, <f64 as std::str::FromStr>::Err> {
     match s.to_lowercase().as_str() {
         "nan" => Ok(f64::NAN), // f64::parse doesn't recognize 'nan'
         s => s.parse::<f64>(), // f64::parse expects lowercase [+-]inf
-    }
-}
-
-impl Scrape {
-    pub fn parse(lines: impl Iterator<Item = io::Result<String>>) -> io::Result<Self> {
-        Self::parse_at(lines, Timestamp::now())
-    }
-
-    pub fn parse_at(
-        lines: impl Iterator<Item = io::Result<String>>,
-        sample_time: Timestamp,
-    ) -> io::Result<Self> {
-        let mut docs: HashMap<String, String> = HashMap::new();
-        let mut types: HashMap<String, SampleType> = HashMap::new();
-        let mut aliases: HashMap<String, String> = HashMap::new();
-        let mut buckets: HashMap<(String, String), Sample> = HashMap::new();
-        let mut samples: Vec<Sample> = vec![];
-
-        for read_line in lines {
-            let line = read_line?;
-            let (metric_name, labels, value, timestamp) = match LineInfo::parse(&line) {
-                LineInfo::Doc { metric_name, doc } => {
-                    docs.insert(metric_name.to_string(), unescape(doc, Escaping::Help));
-                    continue;
-                }
-                LineInfo::Type {
-                    metric_name,
-                    metric_alias,
-                    sample_type,
-                } => {
-                    types.insert(metric_name.to_string(), sample_type);
-                    if let Some(alias) = metric_alias.as_ref() {
-                        aliases.insert(metric_name, alias.to_string());
-                    }
-                    continue;
-                }
-                LineInfo::Sample {
-                    metric_name,
-                    labels,
-                    value,
-                    timestamp,
-                } => (metric_name, labels, value, timestamp),
-                _ => continue,
-            };
-
-            // Parse value or skip
-            let Ok(fvalue) = parse_golang_float(value) else {
-                continue;
-            };
-
-            // Parse timestamp or use given sample time
-            let timestamp = if let Some(time) = timestamp
-                .and_then(|x| x.parse::<i64>().ok())
-                .and_then(|ts_millis| Timestamp::from_millisecond(ts_millis).ok())
-            {
-                time
-            } else {
-                sample_time
-            };
-            match (types.get(metric_name), labels) {
-                (Some(SampleType::Histogram), Some(labels)) => {
-                    if let Some((labels, lt)) = parse_bucket(labels, "le") {
-                        let sample = buckets
-                            .entry((metric_name.to_string(), labels.to_string()))
-                            .or_insert_with(|| Sample {
-                                metric: aliases
-                                    .get(metric_name)
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| metric_name.to_string()),
-                                labels,
-                                value: Value::Histogram(vec![]),
-                                timestamp,
-                            });
-                        sample.value.push_histogram(HistogramCount {
-                            less_than: lt,
-                            count: fvalue,
-                        })
-                    }
-                }
-                (Some(SampleType::Summary), Some(labels)) => {
-                    if let Some((labels, q)) = parse_bucket(labels, "quantile") {
-                        let sample = buckets
-                            .entry((metric_name.to_string(), labels.to_string()))
-                            .or_insert_with(|| Sample {
-                                metric: metric_name.to_string(),
-                                labels,
-                                value: Value::Summary(vec![]),
-                                timestamp,
-                            });
-                        sample.value.push_summary(SummaryCount {
-                            quantile: q,
-                            count: fvalue,
-                        })
-                    }
-                }
-                (ty, labels) => samples.push(Sample {
-                    metric: metric_name.to_string(),
-                    labels: labels.map_or_else(Labels::new, Labels::parse),
-                    value: match ty {
-                        Some(SampleType::Counter) => Value::Counter(fvalue),
-                        Some(SampleType::Gauge) => Value::Gauge(fvalue),
-                        _ => Value::Untyped(fvalue),
-                    },
-                    timestamp,
-                }),
-            };
-        }
-
-        samples.extend(buckets.drain().map(|(_k, v)| v));
-        Ok(Self { docs, samples })
     }
 }
 
