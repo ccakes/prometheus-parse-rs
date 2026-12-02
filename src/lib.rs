@@ -33,7 +33,10 @@ impl Scrape {
             let line = read_line?;
             let (metric_name, labels, value, timestamp) = match LineInfo::parse(&line) {
                 LineInfo::Doc { metric_name, doc } => {
-                    docs.insert(metric_name.into_owned(), unescape(doc, Escaping::Help));
+                    let Some(doc) = unescape(doc, Escaping::Help) else {
+                        continue;
+                    };
+                    docs.insert(metric_name.into_owned(), doc);
                     continue;
                 }
                 LineInfo::Type {
@@ -179,7 +182,7 @@ impl<'a> LineInfo<'a> {
 
         let metric_name = match metric_name {
             Token::Word(name) => Cow::Borrowed(name),
-            Token::Quoted(name) => Cow::Owned(unescape(name, Escaping::Quoted)),
+            Token::Quoted(name) => Cow::Owned(unescape(name, Escaping::Quoted)?),
             Token::Whitespace | Token::Labels(_) | Token::Text(_) => return None,
         };
 
@@ -269,7 +272,7 @@ fn split_quoted_metric_name(labels: &str) -> Option<(Cow<'_, str>, Option<&str>)
         return None;
     }
 
-    Some((Cow::Owned(unescape(metric_name, Escaping::Quoted)), labels))
+    Some((Cow::Owned(unescape(metric_name, Escaping::Quoted)?), labels))
 }
 
 struct Tokens<'a>(&'a str);
@@ -414,7 +417,7 @@ impl Labels {
             let (name, value) = match split_quoted(pair.trim_start()) {
                 Some((name, rest)) => {
                     let value = rest.trim_start().strip_prefix('=')?;
-                    (unescape(name, Escaping::Quoted), value)
+                    (unescape(name, Escaping::Quoted)?, value)
                 }
                 None => {
                     let (name, value) = pair.split_once('=')?;
@@ -431,7 +434,7 @@ impl Labels {
                 return None;
             }
 
-            labels.insert(name, unescape(value, Escaping::Quoted));
+            labels.insert(name, unescape(value, Escaping::Quoted)?);
         }
 
         Some(Self(labels))
@@ -492,7 +495,7 @@ impl Deref for Labels {
     }
 }
 
-fn unescape(s: &str, escaping: Escaping) -> String {
+fn unescape(s: &str, escaping: Escaping) -> Option<String> {
     let mut unescaped = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -501,21 +504,23 @@ fn unescape(s: &str, escaping: Escaping) -> String {
             continue;
         }
 
-        match chars.next() {
-            Some('n') => unescaped.push('\n'),
-            Some('\\') => unescaped.push('\\'),
-            Some('"') if matches!(escaping, Escaping::Quoted) => unescaped.push('"'),
-            Some(c) => {
+        match (chars.next(), escaping) {
+            (Some('n'), _) => unescaped.push('\n'),
+            (Some('\\'), _) => unescaped.push('\\'),
+            (Some('"'), Escaping::Quoted) => unescaped.push('"'),
+            (Some(c), Escaping::Help) => {
                 unescaped.push('\\');
                 unescaped.push(c);
             }
-            None => unescaped.push('\\'),
+            (None, Escaping::Help) => unescaped.push('\\'),
+            (Some(_) | None, Escaping::Quoted) => return None,
         }
     }
 
-    unescaped
+    Some(unescaped)
 }
 
+#[derive(Clone, Copy)]
 enum Escaping {
     Quoted,
     Help,
@@ -900,6 +905,11 @@ mod tests {
         );
         assert_eq!(LineInfo::parse(r#"# HELP "foo"bar doc"#), LineInfo::Ignored);
         assert_eq!(
+            LineInfo::parse(r#"# HELP "foo\tbar" doc"#),
+            LineInfo::Ignored
+        );
+        assert_eq!(LineInfo::parse(r#"{"foo\tbar"} 1"#), LineInfo::Ignored);
+        assert_eq!(
             LineInfo::parse("job:http_requests:rate5m{job=\"api\"} 2.5"),
             LineInfo::Sample {
                 metric_name: "job:http_requests:rate5m".into(),
@@ -964,9 +974,9 @@ mod tests {
         assert_eq!(Labels::parse(""), Some(Labels(HashMap::new())));
         assert_eq!(Labels::parse(" "), Some(Labels(HashMap::new())));
         assert_eq!(
-            Labels::parse(r#"a="x,y=z}" , b = "q\"\\\n\t""#),
+            Labels::parse(r#"a="x,y=z}" , b = "q\"\\\n""#),
             Some(Labels(
-                [("a", "x,y=z}"), ("b", "q\"\\\n\\t")]
+                [("a", "x,y=z}"), ("b", "q\"\\\n")]
                     .iter()
                     .map(pair_to_string)
                     .collect()
@@ -997,6 +1007,9 @@ mod tests {
             r#",foo="bar""#,
             r#"=,foo="bar","#,
             r#"foo="bar",,"#,
+            r#"foo="\t""#,
+            r#"foo="bar\x""#,
+            r#""foo\tbar"="baz""#,
             ",",
             "===",
             "foo",
@@ -1030,6 +1043,8 @@ mod tests {
             r#"foo{="b"} 1"#,
             r#"foo{a=b} 1"#,
             r#"foo{a="b"c} 1"#,
+            r#"foo{a="\t"} 1"#,
+            r#"{"foo\tbar"} 1"#,
         ] {
             let lines = [Ok(line.to_owned())].into_iter();
             let s = Scrape::parse(lines).unwrap();
