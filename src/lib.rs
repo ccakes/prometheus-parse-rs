@@ -161,12 +161,13 @@ impl<'a> LineInfo<'a> {
     }
 
     fn parse_comment(mut tokens: Tokens<'a>) -> Option<Self> {
-        let (
-            Some(Token::Whitespace),
-            Some(Token::Word(keyword)),
-            Some(Token::Whitespace),
-            Some(metric_name),
-        ) = (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+        let keyword = match tokens.next() {
+            Some(Token::Whitespace) => tokens.next(),
+            keyword => keyword,
+        };
+
+        let (Some(Token::Word(keyword)), Some(Token::Whitespace), Some(metric_name)) =
+            (keyword, tokens.next(), tokens.next())
         else {
             return None;
         };
@@ -799,7 +800,23 @@ mod tests {
                 doc: "",
             },
         );
-        assert_eq!(LineInfo::parse("#HELP foo doc"), LineInfo::Ignored);
+        assert_eq!(
+            LineInfo::parse("#HELP foo doc"),
+            LineInfo::Doc {
+                metric_name: "foo".into(),
+                doc: "doc",
+            },
+        );
+        assert_eq!(
+            LineInfo::parse("#TYPE foo gauge"),
+            LineInfo::Type {
+                metric_name: "foo".into(),
+                metric_alias: None,
+                sample_type: SampleType::Gauge,
+            },
+        );
+        assert_eq!(LineInfo::parse("#HELPER foo doc"), LineInfo::Ignored);
+        assert_eq!(LineInfo::parse("#"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# HELPER foo doc"), LineInfo::Ignored);
         assert_eq!(LineInfo::parse("# HELP foo{} doc"), LineInfo::Ignored);
         assert_eq!(
